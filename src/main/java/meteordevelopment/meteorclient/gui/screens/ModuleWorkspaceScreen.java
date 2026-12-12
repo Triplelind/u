@@ -27,7 +27,6 @@ import meteordevelopment.meteorclient.utils.misc.NbtUtils;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.input.KeyInput;
-import net.minecraft.client.gui.Click;
 import org.apache.commons.lang3.SystemUtils;
 
 import java.util.ArrayList;
@@ -290,12 +289,6 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         protected void onPressed(int button) {
             if (button == GLFW_MOUSE_BUTTON_LEFT) module.toggle();
             else if (button == GLFW_MOUSE_BUTTON_RIGHT) openSettings(module);
-        }
-
-        @Override
-        public boolean onMouseReleased(Click click) {
-            if (!mouseOver) pressed = false;
-            return super.onMouseReleased(click);
         }
 
         @Override

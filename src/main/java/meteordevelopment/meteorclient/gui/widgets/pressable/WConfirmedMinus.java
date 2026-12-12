@@ -20,9 +20,9 @@ public class WConfirmedMinus extends WMinus {
     }
 
     @Override
-    public boolean onMouseReleased(Click click) {
-        if (pressed && pressedOnce) super.onMouseReleased(click);
-        pressedOnce = pressed;
-        return pressed = false;
+    protected boolean shouldActivate(int button) {
+        boolean confirmed = pressedOnce;
+        pressedOnce = !pressedOnce;
+        return confirmed;
     }
 }
