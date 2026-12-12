@@ -25,6 +25,12 @@ public abstract class WView extends WVerticalList {
     private double targetScroll;
     private boolean moveAfterPositionWidgets;
 
+    public void scrollToTop() {
+        scroll = 0;
+        targetScroll = 0;
+        invalidate();
+    }
+
     protected boolean handleMouseOver;
 
     @Override

@@ -8,6 +8,9 @@ package meteordevelopment.meteorclient.gui.themes.meteor;
 import meteordevelopment.meteorclient.gui.DefaultSettingsWidgetFactory;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.WidgetScreen;
+import meteordevelopment.meteorclient.gui.screens.ModuleWorkspaceScreen;
+import meteordevelopment.meteorclient.gui.tabs.TabScreen;
+import net.minecraft.client.gui.screen.Screen;
 import meteordevelopment.meteorclient.gui.renderer.packer.GuiTexture;
 import meteordevelopment.meteorclient.gui.themes.meteor.widgets.*;
 import meteordevelopment.meteorclient.gui.themes.meteor.widgets.input.WMeteorDropdown;
@@ -46,6 +49,13 @@ public class MeteorGuiTheme extends GuiTheme {
     private final SettingGroup sgStarscript = settings.createGroup("Starscript");
 
     // General
+
+    public final Setting<Boolean> moduleWorkspace = sgGeneral.add(new BoolSetting.Builder()
+        .name("module-workspace")
+        .description("Use the searchable module workspace. Turn off to use the draggable category grid.")
+        .defaultValue(true)
+        .build()
+    );
 
     public final Setting<Double> scale = sgGeneral.add(new DoubleSetting.Builder()
         .name("scale")
@@ -183,6 +193,17 @@ public class MeteorGuiTheme extends GuiTheme {
     }
 
     // Widgets
+
+    @Override
+    public TabScreen modulesScreen() {
+        return moduleWorkspace.get() ? new ModuleWorkspaceScreen(this) : super.modulesScreen();
+    }
+
+    @Override
+    public boolean isModulesScreen(Screen screen) {
+        return screen instanceof ModuleWorkspaceScreen || super.isModulesScreen(screen);
+    }
+
 
     @Override
     public WWindow window(WWidget icon, String title) {
