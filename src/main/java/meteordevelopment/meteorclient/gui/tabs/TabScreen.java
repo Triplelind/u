@@ -19,6 +19,10 @@ public abstract class TabScreen extends WidgetScreen {
         this.tab = tab;
     }
 
+    public boolean showTopBar() {
+        return true;
+    }
+
     public <T extends WWidget> Cell<T> addDirect(T widget) {
         return super.add(widget);
     }

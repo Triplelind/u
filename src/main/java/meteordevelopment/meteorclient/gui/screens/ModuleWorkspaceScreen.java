@@ -70,7 +70,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         WHorizontalList masthead = panel.add(theme.horizontalList()).expandX().widget();
         masthead.add(theme.label("Module workspace", true)).expandCellX();
         button(masthead, "Classic", () -> {
-            skin.moduleWorkspace.set(false);
+            skin.classicPanels.set(true);
             tab.openScreen(theme);
         }).tooltip = "Switch to the draggable category grid.";
 

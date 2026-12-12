@@ -7,6 +7,9 @@ package meteordevelopment.meteorclient.gui.screens;
 
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
+import meteordevelopment.meteorclient.gui.tabs.Tab;
+import meteordevelopment.meteorclient.gui.themes.meteor.MeteorGuiTheme;
+import meteordevelopment.meteorclient.gui.themes.meteor.widgets.pressable.WMeteorButton;
 import meteordevelopment.meteorclient.gui.tabs.Tabs;
 import meteordevelopment.meteorclient.gui.utils.Cell;
 import meteordevelopment.meteorclient.gui.widgets.containers.WContainer;
@@ -16,6 +19,7 @@ import meteordevelopment.meteorclient.gui.widgets.containers.WWindow;
 import meteordevelopment.meteorclient.gui.widgets.input.WTextBox;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.Category;
+import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.misc.NbtUtils;
@@ -42,8 +46,13 @@ public class ModulesScreen extends TabScreen {
     }
 
     @Override
+    public boolean showTopBar() {
+        return !(theme instanceof MeteorGuiTheme);
+    }
+
+    @Override
     public void initWidgets() {
-        controller = add(new WCategoryController()).widget();
+        controller = add(new WCategoryController()).top().widget();
 
         // Help
         WVerticalList help = add(theme.verticalList()).pad(4).bottom().widget();
@@ -61,7 +70,8 @@ public class ModulesScreen extends TabScreen {
 
     protected WWindow createCategory(WContainer c, Category category, List<Module> moduleList) {
         WWindow w = theme.window(category.name);
-        w.id = category.name;
+        w.id = showTopBar() ? category.name : "classic-panel-" + category.name;
+        w.compactHeader = !showTopBar();
         w.padding = 0;
         w.spacing = 0;
 
@@ -71,7 +81,7 @@ public class ModulesScreen extends TabScreen {
 
         c.add(w);
         w.view.scrollOnlyWhenMouseOver = true;
-        w.view.hasScrollBar = false;
+        w.view.hasScrollBar = true;
         w.view.spacing = 0;
 
         for (Module module : moduleList) {
@@ -79,6 +89,47 @@ public class ModulesScreen extends TabScreen {
         }
 
         return w;
+    }
+
+    private WWindow createHub(WContainer c, MeteorGuiTheme skin) {
+        WWindow w = theme.window("Hub");
+        w.id = "navigation-hub";
+        w.compactHeader = true;
+        w.padding = 0;
+        w.spacing = 0;
+        c.add(w);
+        w.view.spacing = 0;
+        w.view.scrollOnlyWhenMouseOver = true;
+        for (Tab destination : Tabs.get()) {
+            var button = w.add(navigationButton(destination.name)).expandX().widget();
+            button.action = () -> destination.openScreen(theme);
+        }
+        var reset = w.add(navigationButton("Reset layout")).expandX().widget();
+        reset.tooltip = "Restore the category panel positions.";
+        reset.action = () -> {
+            for (WWindow window : controller.windows) {
+                if (window.id == null) continue;
+                var config = theme.getWindowConfig(window.id);
+                config.x = -1;
+                config.y = -1;
+            }
+            tab.openScreen(theme);
+        };
+        var workspace = w.add(navigationButton("Workspace")).expandX().widget();
+        workspace.action = () -> {
+            skin.classicPanels.set(false);
+            tab.openScreen(theme);
+        };
+        return w;
+    }
+
+    private WMeteorButton navigationButton(String title) {
+        return new WMeteorButton(title, null) {
+            @Override
+            public double pad() {
+                return theme.scale(1);
+            }
+        };
     }
 
     // Search
@@ -119,7 +170,8 @@ public class ModulesScreen extends TabScreen {
 
     protected WWindow createSearch(WContainer c) {
         WWindow w = theme.window("Search");
-        w.id = "search";
+        w.id = showTopBar() ? "search" : "classic-panel-search";
+        w.compactHeader = !showTopBar();
         searchWindow = w;
 
         if (theme.categoryIcons()) {
@@ -173,7 +225,8 @@ public class ModulesScreen extends TabScreen {
         if (!hasFavorites) return null;
 
         WWindow w = theme.window("Favorites");
-        w.id = "favorites";
+        w.id = showTopBar() ? "favorites" : "classic-panel-favorites";
+        w.compactHeader = !showTopBar();
         w.padding = 0;
         w.spacing = 0;
 
@@ -227,11 +280,23 @@ public class ModulesScreen extends TabScreen {
     protected class WCategoryController extends WContainer {
         public final List<WWindow> windows = new ArrayList<>();
         private Cell<WWindow> favorites;
+        private int columns = 1;
+        private double columnWidth;
 
         @Override
         public void init() {
             List<Module> moduleList = new ArrayList<>();
-            for (Category category : Modules.loopCategories()) {
+            List<Category> categories = new ArrayList<>();
+            Modules.loopCategories().forEach(categories::add);
+            if (!showTopBar()) {
+                List<Category> preferred = List.of(Categories.Movement, Categories.Player, Categories.Render, Categories.World, Categories.Combat, Categories.Misc);
+                categories.sort(java.util.Comparator.comparingInt(category -> {
+                    int index = preferred.indexOf(category);
+                    return index < 0 ? preferred.size() : index;
+                }));
+            }
+            boolean hubAdded = false;
+            for (Category category : categories) {
                 for (Module module : Modules.get().getGroup(category)) {
                     if (!Config.get().hiddenModules.get().contains(module)) {
                         moduleList.add(module);
@@ -243,8 +308,13 @@ public class ModulesScreen extends TabScreen {
                     windows.add(createCategory(this, category, moduleList));
                     moduleList.clear();
                 }
+                if (category == Categories.World && theme instanceof MeteorGuiTheme skin) {
+                    windows.add(createHub(this, skin));
+                    hubAdded = true;
+                }
             }
 
+            if (!hubAdded && theme instanceof MeteorGuiTheme skin) windows.add(createHub(this, skin));
             windows.add(createSearch(this));
 
             refresh();
@@ -266,40 +336,81 @@ public class ModulesScreen extends TabScreen {
         }
 
         @Override
+        public void calculateSize() {
+            // Restore the normal limit when the screen grows or the number of windows changes.
+            for (Cell<?> cell : cells) {
+                WWindow window = (WWindow) cell.widget();
+                window.view.maxHeight = Math.max(1, getWindowHeight() - theme.scale(128) - (window == searchWindow ? theme.scale(20) : 0));
+            }
+            super.calculateSize();
+
+            double pad = theme.scale(4);
+            // Scrollbars can increase a column's width, so calculate again after limiting heights.
+            for (int pass = 0; pass < 3; pass++) {
+                columnWidth = preferredColumnWidth();
+                columns = Math.max(1, Math.min(cells.size(), (int) ((getWindowWidth() - pad) / (columnWidth + pad))));
+                int rows = (cells.size() + columns - 1) / columns;
+                if (rows <= 1) break;
+                double rowHeight = Math.max(theme.scale(48), (getWindowHeight() - theme.scale(showTopBar() ? 104 : 54) - pad * (rows - 1)) / rows);
+                int searchRow = -1;
+                for (int i = 0; i < cells.size(); i++) {
+                    if (cells.get(i).widget() == searchWindow) searchRow = i / columns;
+                }
+                boolean compact = getWindowHeight() < theme.scale(300) && rows > 1 && searchRow >= 0;
+                double searchRowHeight = rowHeight;
+                if (compact) {
+                    double available = getWindowHeight() - theme.scale(showTopBar() ? 88 : 54) - pad * (rows - 1);
+                    searchRowHeight = Math.max(theme.scale(64), available / rows);
+                    rowHeight = Math.max(theme.scale(32), (available - searchRowHeight) / (rows - 1));
+                }
+                for (int i = 0; i < cells.size(); i++) {
+                    Cell<?> cell = cells.get(i);
+                    WWindow window = (WWindow) cell.widget();
+                    double frameHeight = window.height - window.view.height;
+                    double limit = compact && i / columns == searchRow ? searchRowHeight : rowHeight;
+                    window.view.maxHeight = Math.max(1, Math.min(window.view.maxHeight, limit - frameHeight));
+                }
+                super.calculateSize();
+            }
+            columnWidth = preferredColumnWidth();
+            columns = Math.max(1, Math.min(cells.size(), (int) ((getWindowWidth() - pad) / (columnWidth + pad))));
+        }
+
+        private double preferredColumnWidth() {
+            boolean compact = (!showTopBar() || getWindowHeight() < theme.scale(300)) && cells.size() > 1;
+            return cells.stream()
+                .filter(cell -> !compact || cell.widget() != searchWindow)
+                .mapToDouble(cell -> cell.widget().width).max().orElse(0);
+        }
+
+        @Override
         protected void onCalculateWidgetPositions() {
             double pad = theme.scale(4);
-            double h = theme.scale(40);
-
-            double x = this.x + pad;
-            double y = this.y;
+            double groupWidth = columns * columnWidth + (columns - 1) * pad;
+            double startX = showTopBar() ? Math.max(pad, (getWindowWidth() - groupWidth) / 2) : pad;
+            double x = startX;
+            double y = showTopBar() ? Math.max(this.y, theme.scale(40)) : pad;
+            double rowHeight = 0;
+            int column = 0;
 
             for (Cell<?> cell : cells) {
-                double windowWidth = getWindowWidth();
-                double windowHeight = getWindowHeight();
-
-                if (x + cell.width > windowWidth) {
-                    x = x + pad;
-                    y += h;
+                if (column == columns) {
+                    x = startX;
+                    y += rowHeight + pad;
+                    rowHeight = 0;
+                    column = 0;
                 }
 
-                if (x > windowWidth) {
-                    x = windowWidth / 2.0 - cell.width / 2.0;
-                    if (x < 0) x = 0;
-                }
-                if (y > windowHeight) {
-                    y = windowHeight / 2.0 - cell.height / 2.0;
-                    if (y < 0) y = 0;
-                }
-
-                cell.x = x;
+                cell.x = Math.max(0, Math.min(x, getWindowWidth() - columnWidth));
                 cell.y = y;
-
-                cell.width = cell.widget().width;
+                cell.width = columnWidth;
                 cell.height = cell.widget().height;
-
+                cell.expandWidgetX();
                 cell.alignWidget();
 
-                x += cell.width + pad;
+                x += columnWidth + pad;
+                rowHeight = Math.max(rowHeight, cell.height);
+                column++;
             }
         }
     }

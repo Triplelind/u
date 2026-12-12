@@ -50,9 +50,9 @@ public class MeteorGuiTheme extends GuiTheme {
 
     // General
 
-    public final Setting<Boolean> moduleWorkspace = sgGeneral.add(new BoolSetting.Builder()
-        .name("module-workspace")
-        .description("Use the searchable module workspace. Turn off to use the draggable category grid.")
+    public final Setting<Boolean> classicPanels = sgGeneral.add(new BoolSetting.Builder()
+        .name("classic-panels")
+        .description("Use compact draggable category panels. Turn off for the searchable workspace.")
         .defaultValue(true)
         .build()
     );
@@ -96,11 +96,11 @@ public class MeteorGuiTheme extends GuiTheme {
 
     // Colors
 
-    public final Setting<SettingColor> accentColor = color("accent", "Main color of the GUI.", new SettingColor(145, 61, 226));
-    public final Setting<SettingColor> checkboxColor = color("checkbox", "Color of checkbox.", new SettingColor(145, 61, 226));
+    public final Setting<SettingColor> accentColor = color("accent", "Main color of the GUI.", new SettingColor(185, 48, 55));
+    public final Setting<SettingColor> checkboxColor = color("checkbox", "Color of checkbox.", new SettingColor(185, 48, 55));
     public final Setting<SettingColor> plusColor = color("plus", "Color of plus button.", new SettingColor(50, 255, 50));
     public final Setting<SettingColor> minusColor = color("minus", "Color of minus button.", new SettingColor(255, 50, 50));
-    public final Setting<SettingColor> favoriteColor = color("favorite", "Color of checked favorite button.", new SettingColor(250, 215, 0));
+    public final Setting<SettingColor> favoriteColor = color("favorite", "Color of checked favorite button.", new SettingColor(240, 198, 94));
 
     // Text
 
@@ -116,12 +116,12 @@ public class MeteorGuiTheme extends GuiTheme {
     public final ThreeStateColorSetting backgroundColor = new ThreeStateColorSetting(
             sgBackgroundColors,
             "background",
-            new SettingColor(20, 20, 20, 200),
-            new SettingColor(30, 30, 30, 200),
-            new SettingColor(40, 40, 40, 200)
+            new SettingColor(17, 28, 23, 235),
+            new SettingColor(30, 44, 35, 235),
+            new SettingColor(43, 57, 46, 235)
     );
 
-    public final Setting<SettingColor> moduleBackground = color(sgBackgroundColors, "module-background", "Color of module background when active.", new SettingColor(50, 50, 50));
+    public final Setting<SettingColor> moduleBackground = color(sgBackgroundColors, "module-background", "Color of module background when active.", new SettingColor(48, 58, 49));
 
     // Outline
 
@@ -144,8 +144,8 @@ public class MeteorGuiTheme extends GuiTheme {
     public final ThreeStateColorSetting scrollbarColor = new ThreeStateColorSetting(
             sgScrollbar,
             "Scrollbar",
-            new SettingColor(30, 30, 30, 200),
-            new SettingColor(40, 40, 40, 200),
+            new SettingColor(30, 44, 35, 235),
+            new SettingColor(43, 57, 46, 235),
             new SettingColor(50, 50, 50, 200)
     );
 
@@ -160,7 +160,7 @@ public class MeteorGuiTheme extends GuiTheme {
     );
 
     public final Setting<SettingColor> sliderLeft = color(sgSlider, "slider-left", "Color of slider left part.", new SettingColor(100,35,170));
-    public final Setting<SettingColor> sliderRight = color(sgSlider, "slider-right", "Color of slider right part.", new SettingColor(50, 50, 50));
+    public final Setting<SettingColor> sliderRight = color(sgSlider, "slider-right", "Color of slider right part.", new SettingColor(48, 58, 49));
 
     // Starscript
 
@@ -196,7 +196,7 @@ public class MeteorGuiTheme extends GuiTheme {
 
     @Override
     public TabScreen modulesScreen() {
-        return moduleWorkspace.get() ? new ModuleWorkspaceScreen(this) : super.modulesScreen();
+        return classicPanels.get() ? super.modulesScreen() : new ModuleWorkspaceScreen(this);
     }
 
     @Override

@@ -21,6 +21,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_RIGHT;
 
 public abstract class WWindow extends WVerticalList {
     public double padding = 8;
+    public boolean compactHeader;
     public Consumer<WContainer> beforeHeaderInit;
     public String id;
 
@@ -157,9 +158,10 @@ public abstract class WWindow extends WVerticalList {
                 beforeHeaderInit.accept(this);
             }
 
-            add(theme.label(title, true)).expandCellX().center().pad(4);
+            Cell<?> titleCell = add(theme.label(title, !compactHeader)).expandCellX().centerY().pad(compactHeader ? 2 : 4);
+            if (!compactHeader) titleCell.center();
 
-            triangle = add(theme.triangle()).pad(4).right().centerY().widget();
+            triangle = add(theme.triangle()).pad(compactHeader ? 2 : 4).right().centerY().widget();
             triangle.action = () -> setExpanded(!expanded);
         }
 
