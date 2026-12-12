@@ -22,6 +22,7 @@ public class CustomTextRenderer implements TextRenderer {
     public final FontFace fontFace;
 
     private final Font[] fonts;
+    private final ByteBuffer fontData;
     private Font font;
 
     private boolean building;
@@ -32,12 +33,18 @@ public class CustomTextRenderer implements TextRenderer {
     public CustomTextRenderer(FontFace fontFace) throws IOException {
         this.fontFace = fontFace;
 
-        ByteBuffer buffer = fontFace.readToDirectByteBuffer();
-
+        fontData = fontFace.readToDirectByteBuffer();
         fonts = new Font[5];
-        for (int i = 0; i < fonts.length; i++) {
-            fonts[i] = new Font(buffer, (int) Math.round(27 * ((i * 0.5) + 1)));
-        }
+        fonts[0] = createFont(0);
+    }
+
+    private Font createFont(int index) {
+        return new Font(fontData, (int) Math.round(27 * ((index * 0.5) + 1)));
+    }
+
+    private Font fontAt(int index) {
+        if (fonts[index] == null) fonts[index] = createFont(index);
+        return fonts[index];
     }
 
     @Override
@@ -49,10 +56,8 @@ public class CustomTextRenderer implements TextRenderer {
     public void begin(double scale, boolean scaleOnly, boolean big) {
         if (building) throw new RuntimeException("CustomTextRenderer.begin() called twice");
 
-        if (!scaleOnly) mesh.begin();
-
         if (big) {
-            this.font = fonts[fonts.length - 1];
+            this.font = fontAt(fonts.length - 1);
         }
         else {
             double scaleA = Math.floor(scale * 10) / 10;
@@ -64,8 +69,10 @@ public class CustomTextRenderer implements TextRenderer {
             else if (scaleA >= 1.5) scaleI = 2;
             else scaleI = 1;
 
-            font = fonts[scaleI - 1];
+            font = fontAt(scaleI - 1);
         }
+
+        if (!scaleOnly) mesh.begin();
 
         this.building = true;
         this.scaleOnly = scaleOnly;
@@ -137,7 +144,7 @@ public class CustomTextRenderer implements TextRenderer {
 
     public void destroy() {
         for (Font font : this.fonts) {
-            font.texture.close();
+            if (font != null) font.texture.close();
         }
     }
 }
