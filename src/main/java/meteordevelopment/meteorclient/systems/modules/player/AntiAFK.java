@@ -11,7 +11,9 @@ import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.player.ChatUtils;
+import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
+import meteordevelopment.meteorclient.utils.player.SwingMode;
 import meteordevelopment.orbit.EventHandler;
 
 import java.util.List;
@@ -58,13 +60,13 @@ public class AntiAFK extends Module {
         .name("strafe")
         .description("Strafe right and left.")
         .defaultValue(false)
-        .onChanged(aBoolean -> {
+        .onChanged(_ -> {
             strafeTimer = 0;
             direction = false;
 
             if (isActive()) {
-                mc.options.leftKey.setPressed(false);
-                mc.options.rightKey.setPressed(false);
+                mc.options.keyLeft.setDown(false);
+                mc.options.keyRight.setDown(false);
             }
         })
         .build()
@@ -100,6 +102,31 @@ public class AntiAFK extends Module {
         .range(-90, 90)
         .sliderRange(-90, 90)
         .visible(() -> spin.get() && spinMode.get() == SpinMode.Server)
+        .build()
+    );
+
+    private final Setting<Boolean> switchHotbar = sgActions.add(new BoolSetting.Builder()
+        .name("switch-hotbar")
+        .description("Randomly switches active hotbar slots to avoid AFK detection.")
+        .defaultValue(false)
+        .build()
+    );
+
+    private final Setting<Integer> switchDelay = sgActions.add(new IntSetting.Builder()
+        .name("switch-delay")
+        .description("The delay between hotbar switches in seconds.")
+        .defaultValue(5)
+        .min(1)
+        .sliderMax(30)
+        .visible(switchHotbar::get)
+        .build()
+    );
+
+    private final Setting<Boolean> randomHotbarSlot = sgActions.add(new BoolSetting.Builder()
+        .name("random-slot")
+        .description("Switches to a completely random slot instead of sequential.")
+        .defaultValue(true)
+        .visible(switchHotbar::get)
         .build()
     );
 
@@ -151,6 +178,7 @@ public class AntiAFK extends Module {
     private int messageI = 0;
     private int sneakTimer = 0;
     private int strafeTimer = 0;
+    private int hotbarTimer = 0;
     private boolean direction = false;
     private float lastYaw;
 
@@ -161,15 +189,16 @@ public class AntiAFK extends Module {
             sendMessages.set(false);
         }
 
-        lastYaw = mc.player.getYaw();
+        lastYaw = mc.player.getYRot();
         messageTimer = delay.get() * 20;
+        hotbarTimer = switchDelay.get() * 20;
     }
 
     @Override
     public void onDeactivate() {
         if (strafe.get()) {
-            mc.options.leftKey.setPressed(false);
-            mc.options.rightKey.setPressed(false);
+            mc.options.keyLeft.setDown(false);
+            mc.options.keyRight.setDown(false);
         }
     }
 
@@ -179,27 +208,30 @@ public class AntiAFK extends Module {
 
         // Jump
         if (jump.get()) {
-            if (mc.options.jumpKey.isPressed()) mc.options.jumpKey.setPressed(false);
-            else if (random.nextInt(99) == 0) mc.options.jumpKey.setPressed(true);
+            if (mc.options.keyJump.isDown()) {
+                mc.options.keyJump.setDown(false);
+            } else if (mc.player.onGround() && random.nextInt(99) == 0) {
+                mc.options.keyJump.setDown(true);
+            }
         }
 
         // Swing
         if (swing.get() && random.nextInt(99) == 0) {
-            mc.player.swingHand(mc.player.getActiveHand());
+            SwingMode.Both.attackSwing(mc.player.getUsedItemHand());
         }
 
         // Sneak
         if (sneak.get()) {
             if (sneakTimer++ >= sneakTime.get()) {
-                mc.options.sneakKey.setPressed(false);
+                mc.options.keyShift.setDown(false);
                 if (random.nextInt(99) == 0) sneakTimer = 0; // Sneak after ~5 seconds
-            } else mc.options.sneakKey.setPressed(true);
+            } else mc.options.keyShift.setDown(true);
         }
 
         // Strafe
         if (strafe.get() && strafeTimer-- <= 0) {
-            mc.options.leftKey.setPressed(!direction);
-            mc.options.rightKey.setPressed(direction);
+            mc.options.keyLeft.setDown(!direction);
+            mc.options.keyRight.setDown(direction);
             direction = !direction;
             strafeTimer = 20;
         }
@@ -208,9 +240,26 @@ public class AntiAFK extends Module {
         if (spin.get()) {
             lastYaw += spinSpeed.get();
             switch (spinMode.get()) {
-                case Client -> mc.player.setYaw(lastYaw);
+                case Client -> mc.player.setYRot(lastYaw);
                 case Server -> Rotations.rotate(lastYaw, pitch.get(), -15);
             }
+        }
+
+        // Switch Hotbar
+        if (switchHotbar.get() && hotbarTimer-- <= 0) {
+            int currentSlot = mc.player.getInventory().getSelectedSlot();
+            int nextSlot;
+
+            if (randomHotbarSlot.get()) {
+                do {
+                    nextSlot = random.nextInt(9);
+                } while (nextSlot == currentSlot);
+            } else {
+                nextSlot = (currentSlot + 1) % 9;
+            }
+
+            InvUtils.swap(nextSlot, false);
+            hotbarTimer = switchDelay.get() * 20;
         }
 
         // Messages

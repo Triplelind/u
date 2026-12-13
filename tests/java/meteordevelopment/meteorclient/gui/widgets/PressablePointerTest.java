@@ -10,12 +10,12 @@ import meteordevelopment.meteorclient.gui.widgets.containers.WView;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WPressable;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WConfirmedButton;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WConfirmedMinus;
-import net.minecraft.client.gui.Click;
-import net.minecraft.client.input.MouseInput;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.input.MouseButtonInfo;
 
 public final class PressablePointerTest {
-    private static final int LEFT = 0;
-    private static final int RIGHT = 1;
+    private static final int LEFT = com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT;
+    private static final int RIGHT = com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_RIGHT;
 
     public static void main(String[] args) {
         WView view = new WView() {};
@@ -28,6 +28,7 @@ public final class PressablePointerTest {
         move(view, 10, 10, 0, 0);
         view.mouseClicked(event(10, 10, LEFT), false);
         move(view, 150, 80, 10, 10);
+        check(!first.mouseOver, "leaving the view must clear row hover in one move");
         view.mouseReleased(event(150, 80, LEFT));
         move(view, 10, 30, 150, 80);
         view.mouseClicked(event(10, 30, LEFT), false);
@@ -98,14 +99,12 @@ public final class PressablePointerTest {
         return probe;
     }
 
-    private static Click event(double x, double y, int button) {
-        return new Click(x, y, new MouseInput(button, 0));
+    private static MouseButtonEvent event(double x, double y, int button) {
+        return new MouseButtonEvent(x, y, new MouseButtonInfo(button, 0));
     }
 
     private static void move(WView view, double x, double y, double oldX, double oldY) {
         view.mouseMoved(x, y, oldX, oldY);
-        // This version updates container hover after dispatching the first move.
-        view.mouseMoved(x, y, x, y);
     }
 
     private static void check(boolean condition, String message) {

@@ -7,9 +7,10 @@ package meteordevelopment.meteorclient.events.world;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import meteordevelopment.meteorclient.events.Cancellable;
-import net.minecraft.block.BlockState;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 public class CollisionShapeEvent extends Cancellable {
     private static final CollisionShapeEvent INSTANCE = new CollisionShapeEvent();
@@ -17,8 +18,13 @@ public class CollisionShapeEvent extends Cancellable {
     public BlockState state;
     public BlockPos pos;
     public VoxelShape shape;
+    public Entity entity;
 
     public static CollisionShapeEvent get(BlockState state, BlockPos pos, VoxelShape shape) {
+        return get(state, pos, shape, null);
+    }
+
+    public static CollisionShapeEvent get(BlockState state, BlockPos pos, VoxelShape shape, Entity entity) {
         CollisionShapeEvent event = INSTANCE;
 
         if (!RenderSystem.isOnRenderThread()) {
@@ -29,6 +35,7 @@ public class CollisionShapeEvent extends Cancellable {
         event.state = state;
         event.pos = pos;
         event.shape = shape;
+        event.entity = entity;
 
         return event;
     }

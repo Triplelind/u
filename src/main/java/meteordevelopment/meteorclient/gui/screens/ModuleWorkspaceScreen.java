@@ -25,8 +25,8 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.misc.NbtUtils;
 import meteordevelopment.meteorclient.utils.render.color.Color;
-import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.input.KeyInput;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.input.KeyEvent;
 import org.apache.commons.lang3.SystemUtils;
 
 import java.util.ArrayList;
@@ -35,7 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 
-import static org.lwjgl.glfw.GLFW.*;
+import static com.mojang.blaze3d.platform.InputConstants.*;
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowHeight;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
@@ -63,7 +63,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
 
     @Override
     public void initWidgets() {
-        Workspace panel = add(new Workspace()).top().centerX().marginTop(40).widget();
+        Workspace panel = add(new Workspace()).top().centerX().padTop(40).widget();
         panel.spacing = 5;
 
         WHorizontalList masthead = panel.add(theme.horizontalList()).expandX().widget();
@@ -157,7 +157,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
     }
 
     @Override
-    protected void onRenderBefore(DrawContext graphics, float delta) {
+    protected void onRenderBefore(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         // Check external changes (keybinds, profiles, or the settings screen) before drawing.
         for (var entry : modules.entrySet()) {
             Module module = entry.getValue();
@@ -197,7 +197,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         WHorizontalList row = results.add(theme.horizontalList()).expandX().widget();
         row.spacing = 2;
 
-        if (theme.categoryIcons()) row.add(theme.item(module.category.icon)).padHorizontal(2);
+        if (theme.categoryIcons()) row.add(theme.item(module.category.icon.get())).padHorizontal(2);
         row.add(new ModuleRow(module)).expandX();
 
         WFavorite favorite = row.add(theme.favorite(module.favorite)).widget();
@@ -211,10 +211,10 @@ public final class ModuleWorkspaceScreen extends TabScreen {
     }
 
     @Override
-    public boolean keyPressed(KeyInput key) {
+    public boolean keyPressed(KeyEvent key) {
         if (locked) return false;
-        int shortcut = SystemUtils.IS_OS_MAC ? GLFW_MOD_SUPER : GLFW_MOD_CONTROL;
-        if (key.key() == GLFW_KEY_F && (key.modifiers() & shortcut) != 0) {
+        int shortcut = SystemUtils.IS_OS_MAC ? MOD_SUPER : MOD_CONTROL;
+        if (key.key() == KEY_F && (key.modifiers() & shortcut) != 0) {
             search.setFocused(true);
             search.setCursorMax();
             return true;
@@ -223,7 +223,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
     }
 
     private void openSettings(Module module) {
-        mc.setScreen(theme.moduleScreen(module));
+        mc.gui.setScreen(theme.moduleScreen(module));
     }
 
     @Override
@@ -287,8 +287,8 @@ public final class ModuleWorkspaceScreen extends TabScreen {
 
         @Override
         protected void onPressed(int button) {
-            if (button == GLFW_MOUSE_BUTTON_LEFT) module.toggle();
-            else if (button == GLFW_MOUSE_BUTTON_RIGHT) openSettings(module);
+            if (button == MOUSE_BUTTON_LEFT) module.toggle();
+            else if (button == MOUSE_BUTTON_RIGHT) openSettings(module);
         }
 
         @Override

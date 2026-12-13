@@ -1,16 +1,15 @@
 {
   "required": false,
   "package": "meteordevelopment.meteorclient.mixin.sodium",
-  "compatibilityLevel": "JAVA_21",
+  "compatibilityLevel": "JAVA_25",
   "plugin": "meteordevelopment.meteorclient.MixinPlugin",
   "client": [
-    "MeshVertexConsumerMixin",
-    "SodiumBlockOcclusionCacheMixin",
+    "AbstractBlockRenderContextMixin",
     "SodiumBlockRendererMixin",
+    "SodiumChunkBuilderMeshingTaskMixin",
     "SodiumDefaultFluidRendererMixin",
     "SodiumFluidRendererImplDefaultRenderContextMixin",
     "SodiumFluidRendererImplMixin",
-    "SodiumInnerPartitionBSPNodeMixin",
     "SodiumLightDataAccessMixin",
     "SodiumWorldRendererMixin"
   ],

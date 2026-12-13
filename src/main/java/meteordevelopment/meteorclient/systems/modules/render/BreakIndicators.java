@@ -5,10 +5,12 @@
 
 package meteordevelopment.meteorclient.systems.modules.render;
 
+import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
-import meteordevelopment.meteorclient.mixin.ClientPlayerInteractionManagerAccessor;
-import meteordevelopment.meteorclient.mixin.WorldRendererAccessor;
+import meteordevelopment.meteorclient.mixin.MultiPlayerGameModeAccessor;
+import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
+import meteordevelopment.meteorclient.renderer.text.TextRenderer;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -18,17 +20,29 @@ import meteordevelopment.meteorclient.systems.modules.world.PacketMine;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.block.BlockState;
-import net.minecraft.entity.player.BlockBreakingInfo;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Box;
-import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.BlockDestructionProgress;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import meteordevelopment.meteorclient.utils.render.NametagUtils;
+import net.minecraft.world.entity.Entity;
+import org.joml.Vector3d;
 
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.SortedSet;
 
 public class BreakIndicators extends Module {
+    private static final Color LABEL_BACKGROUND = new Color(0, 0, 0, 150);
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    private final Setting<Boolean> showBreaker = sgGeneral.add(new BoolSetting.Builder()
+        .name("show-breaker")
+        .description("Show the tracked actor associated with server-reported breaking progress.")
+        .defaultValue(true)
+        .build()
+    );
 
     private final Setting<ShapeMode> shapeMode = sgGeneral.add(new EnumSetting.Builder<ShapeMode>()
         .name("shape-mode")
@@ -78,6 +92,7 @@ public class BreakIndicators extends Module {
 
     private final Color cSides = new Color();
     private final Color cLines = new Color();
+    private final Vector3d labelPos = new Vector3d();
 
     public BreakIndicators() {
         super(Categories.Render, "break-indicators", "Renders the progress of a block being broken.");
@@ -95,65 +110,127 @@ public class BreakIndicators extends Module {
         if (!b.isActive()) return;
 
         if (b.normalMining != null) {
-            VoxelShape voxelShape = b.normalMining.blockState.getOutlineShape(mc.world, b.normalMining.blockPos);
+            VoxelShape voxelShape = b.normalMining.blockState.getShape(mc.level, b.normalMining.blockPos);
             if (voxelShape.isEmpty()) return;
 
             double normalised = Math.min(1, b.normalMining.progress());
-            renderBlock(event, voxelShape.getBoundingBox(), b.normalMining.blockPos, 1 - normalised, normalised);
+            renderBlock(event, voxelShape.bounds(), b.normalMining.blockPos, 1 - normalised, normalised);
         }
 
         if (b.packetMining != null) {
-            VoxelShape voxelShape = b.packetMining.blockState.getOutlineShape(mc.world, b.packetMining.blockPos);
+            VoxelShape voxelShape = b.packetMining.blockState.getShape(mc.level, b.packetMining.blockPos);
             if (voxelShape.isEmpty()) return;
 
             double normalised = Math.min(1, b.packetMining.progress());
-            renderBlock(event, voxelShape.getBoundingBox(), b.packetMining.blockPos, 1 - normalised, normalised);
+            renderBlock(event, voxelShape.bounds(), b.packetMining.blockPos, 1 - normalised, normalised);
         }
     }
 
     private void renderNormal(Render3DEvent event) {
-        Map<Integer, BlockBreakingInfo> blocks = ((WorldRendererAccessor) mc.worldRenderer).meteor$getBlockBreakingInfos();
-
-        float ownBreakingStage = ((ClientPlayerInteractionManagerAccessor) mc.interactionManager).meteor$getBreakingProgress();
-        BlockPos ownBreakingPos = ((ClientPlayerInteractionManagerAccessor) mc.interactionManager).meteor$getCurrentBreakingBlockPos();
+        float ownBreakingStage = ((MultiPlayerGameModeAccessor) mc.gameMode).meteor$getBreakingProgress();
+        BlockPos ownBreakingPos = ((MultiPlayerGameModeAccessor) mc.gameMode).meteor$getCurrentBreakingBlockPos();
 
         if (ownBreakingPos != null && ownBreakingStage > 0) {
-            BlockState state = mc.world.getBlockState(ownBreakingPos);
-            VoxelShape shape = state.getOutlineShape(mc.world, ownBreakingPos);
+            BlockState state = mc.level.getBlockState(ownBreakingPos);
+            VoxelShape shape = state.getShape(mc.level, ownBreakingPos);
             if (shape == null || shape.isEmpty()) return;
 
-            Box orig = shape.getBoundingBox();
+            AABB orig = shape.bounds();
 
             double shrinkFactor = 1d - ownBreakingStage;
 
             renderBlock(event, orig, ownBreakingPos, shrinkFactor, ownBreakingStage);
         }
 
-        blocks.values().forEach(info -> {
+        for (SortedSet<BlockDestructionProgress> progresses : mc.level.destructionProgress().values()) {
+            if (progresses.isEmpty()) continue;
+
+            BlockDestructionProgress info = progresses.last();
             BlockPos pos = info.getPos();
-            int stage = info.getStage();
-            if (pos.equals(ownBreakingPos)) return;
+            int stage = info.getProgress();
+            if (pos.equals(ownBreakingPos)) continue;
 
-            BlockState state = mc.world.getBlockState(pos);
-            VoxelShape shape = state.getOutlineShape(mc.world, pos);
-            if (shape == null || shape.isEmpty()) return;
+            BlockState state = mc.level.getBlockState(pos);
+            VoxelShape shape = state.getShape(mc.level, pos);
+            if (shape == null || shape.isEmpty()) continue;
 
-            Box orig = shape.getBoundingBox();
+            AABB orig = shape.bounds();
 
             double shrinkFactor = (9 - (stage + 1)) / 9d;
             double progress = 1d - shrinkFactor;
 
             renderBlock(event, orig, pos, shrinkFactor, progress);
-        });
+        }
+    }
+
+    @EventHandler
+    private void onRender2D(Render2DEvent event) {
+        if (!showBreaker.get() || mc.level == null || mc.gameMode == null) return;
+        BlockPos ownPos = ((MultiPlayerGameModeAccessor) mc.gameMode).meteor$getCurrentBreakingBlockPos();
+        List<LabelBounds> drawnLabels = new ArrayList<>();
+        for (var progresses : mc.level.destructionProgress().values()) {
+            if (progresses.isEmpty()) continue;
+            BlockDestructionProgress info = progresses.last();
+            BlockPos block = info.getPos();
+            if (block.equals(ownPos)) continue;
+            VoxelShape shape = mc.level.getBlockState(block).getShape(mc.level, block);
+            if (shape == null || shape.isEmpty()) continue;
+
+            Entity actor = mc.level.getEntity(info.getId());
+            String label = "Breaker: " + (actor == null ? "unknown" : actor.getName().getString());
+            labelPos.set(block.getX() + 0.5, block.getY() + 1.1, block.getZ() + 0.5);
+            if (!NametagUtils.to2D(labelPos, 1, false)) continue;
+
+            NametagUtils.begin(labelPos, event.graphics);
+            TextRenderer text = TextRenderer.get();
+            text.beginBig(event.graphics);
+            double width = text.getWidth(label);
+            double height = text.getHeight();
+            double scale = NametagUtils.scale;
+            if (!(scale > 0) || !Double.isFinite(scale)) {
+                text.end();
+                NametagUtils.end(event.graphics);
+                continue;
+            }
+            double offset = 0;
+            LabelBounds bounds;
+            boolean overlap;
+            int attempts = 0;
+            do {
+                bounds = new LabelBounds(labelPos.x - (width / 2 + 4) * scale, labelPos.y + (-height - 1 + offset) * scale,
+                    labelPos.x + (width / 2 + 4) * scale, labelPos.y + (1 + offset) * scale);
+                overlap = false;
+                for (LabelBounds drawn : drawnLabels) {
+                    if (bounds.overlaps(drawn)) {
+                        offset += (drawn.bottom - bounds.top) / scale;
+                        overlap = true;
+                        break;
+                    }
+                }
+            } while (overlap && ++attempts <= drawnLabels.size());
+            drawnLabels.add(bounds);
+            Renderer2D.COLOR.begin();
+            Renderer2D.COLOR.quad(-width / 2 - 1, -height - 1 + offset, width + 2, height + 2, LABEL_BACKGROUND);
+            Renderer2D.COLOR.render();
+            text.render(label, -width / 2, -height + offset, Color.WHITE);
+            text.end();
+            NametagUtils.end(event.graphics);
+        }
+    }
+
+    private record LabelBounds(double left, double top, double right, double bottom) {
+        private boolean overlaps(LabelBounds other) {
+            return left < other.right && right > other.left && top < other.bottom && bottom > other.top;
+        }
     }
 
     private void renderPacket(Render3DEvent event, List<PacketMine.MyBlock> blocks) {
         for (PacketMine.MyBlock block : blocks) {
             if (block.mining && block.progress() != Double.POSITIVE_INFINITY) {
-                VoxelShape shape = block.blockState.getOutlineShape(mc.world, block.blockPos);
+                VoxelShape shape = block.blockState.getShape(mc.level, block.blockPos);
                 if (shape == null || shape.isEmpty()) return;
 
-                Box orig = shape.getBoundingBox();
+                AABB orig = shape.bounds();
 
                 double progressNormalised = Math.min(1, block.progress());
                 double shrinkFactor = 1d - progressNormalised;
@@ -164,16 +241,16 @@ public class BreakIndicators extends Module {
         }
     }
 
-    private void renderBlock(Render3DEvent event, Box orig, BlockPos pos, double shrinkFactor, double progress) {
-        Box box = orig.shrink(
-            orig.getLengthX() * shrinkFactor,
-            orig.getLengthY() * shrinkFactor,
-            orig.getLengthZ() * shrinkFactor
+    private void renderBlock(Render3DEvent event, AABB orig, BlockPos pos, double shrinkFactor, double progress) {
+        AABB box = orig.contract(
+            orig.getXsize() * shrinkFactor,
+            orig.getYsize() * shrinkFactor,
+            orig.getZsize() * shrinkFactor
         );
 
-        double xShrink = (orig.getLengthX() * shrinkFactor) / 2;
-        double yShrink = (orig.getLengthY() * shrinkFactor) / 2;
-        double zShrink = (orig.getLengthZ() * shrinkFactor) / 2;
+        double xShrink = (orig.getXsize() * shrinkFactor) / 2;
+        double yShrink = (orig.getYsize() * shrinkFactor) / 2;
+        double zShrink = (orig.getZsize() * shrinkFactor) / 2;
 
         double x1 = pos.getX() + box.minX + xShrink;
         double y1 = pos.getY() + box.minY + yShrink;

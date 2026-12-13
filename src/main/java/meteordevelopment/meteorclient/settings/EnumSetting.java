@@ -5,7 +5,8 @@
 
 package meteordevelopment.meteorclient.settings;
 
-import net.minecraft.nbt.NbtCompound;
+import meteordevelopment.meteorclient.utils.world.Dimension;
+import net.minecraft.nbt.CompoundTag;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -40,20 +41,30 @@ public class EnumSetting<T extends Enum<?>> extends Setting<T> {
     }
 
     @Override
-    public List<String> getSuggestions() {
+    public Iterable<String> getSuggestions() {
         return suggestions;
     }
 
     @Override
-    public NbtCompound save(NbtCompound tag) {
+    public CompoundTag save(CompoundTag tag) {
         tag.putString("value", get().toString());
 
         return tag;
     }
 
     @Override
-    public T load(NbtCompound tag) {
-        parse(tag.getString("value", ""));
+    public T load(CompoundTag tag) {
+        String value = tag.getStringOr("value", "");
+
+        // Dimension#toString returned the namespaced id for a while, so older saves hold "minecraft:the_nether"
+        if (!parse(value) && get() instanceof Dimension) {
+            for (Dimension dimension : Dimension.values()) {
+                if (value.equals(dimension.toIdentifier())) {
+                    parse(dimension.toString());
+                    break;
+                }
+            }
+        }
 
         return get();
     }

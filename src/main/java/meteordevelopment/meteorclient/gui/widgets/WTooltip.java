@@ -8,6 +8,8 @@ package meteordevelopment.meteorclient.gui.widgets;
 import meteordevelopment.meteorclient.gui.renderer.GuiRenderer;
 import meteordevelopment.meteorclient.gui.widgets.containers.WContainer;
 
+import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
+
 public abstract class WTooltip extends WContainer implements WRoot {
     private boolean valid;
 
@@ -19,7 +21,8 @@ public abstract class WTooltip extends WContainer implements WRoot {
 
     @Override
     public void init() {
-        add(theme.label(text)).pad(4);
+        double available = Math.max(1, getWindowWidth() - theme.scale(8));
+        add(theme.label(text, Math.min(300, available / theme.scale(1)))).pad(4);
     }
 
     @Override

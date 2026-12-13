@@ -52,6 +52,12 @@ public class WMeteorWindow extends WWindow implements MeteorWidget {
             top.set(background.r / 2, background.g / 2, background.b / 2, background.a);
             bottom.set(background.r * 3 / 4, background.g * 3 / 4, background.b * 3 / 4, background.a);
             renderer.quad(x, y, width, height, top, top, bottom, bottom);
+            if (compactHeader) {
+                Color accent = theme().accentColor.get();
+                trim.set(accent.r, accent.g, accent.b, accent.a * 3 / 4);
+                renderer.quad(x, y + height - theme.scale(1), width, theme.scale(1), trim);
+                return;
+            }
             renderer.quad(x, y, width, theme.scale(1), theme().accentColor.get());
             Color gold = theme().favoriteColor.get();
             trim.set(gold.r, gold.g, gold.b, gold.a * 2 / 3);

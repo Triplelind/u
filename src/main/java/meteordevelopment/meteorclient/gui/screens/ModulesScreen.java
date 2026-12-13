@@ -5,6 +5,7 @@
 
 package meteordevelopment.meteorclient.gui.screens;
 
+import com.mojang.datafixers.util.Pair;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
 import meteordevelopment.meteorclient.gui.tabs.Tab;
@@ -23,18 +24,20 @@ import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.misc.NbtUtils;
-import net.minecraft.client.input.KeyInput;
-import net.minecraft.client.util.MacWindowUtil;
-import net.minecraft.item.Items;
-import net.minecraft.util.Pair;
+import meteordevelopment.meteorclient.utils.misc.input.Input;
+import meteordevelopment.meteorclient.utils.render.DisplayItemUtils;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.world.item.Items;
+import org.apache.commons.lang3.SystemUtils;
+import org.jspecify.annotations.NonNull;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static com.mojang.blaze3d.platform.InputConstants.*;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowHeight;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
-import static org.lwjgl.glfw.GLFW.*;
 
 public class ModulesScreen extends TabScreen {
     private WCategoryController controller;
@@ -55,9 +58,11 @@ public class ModulesScreen extends TabScreen {
         controller = add(new WCategoryController()).top().widget();
 
         // Help
-        WVerticalList help = add(theme.verticalList()).pad(4).bottom().widget();
-        help.add(theme.label("Left click - Toggle module"));
-        help.add(theme.label("Right click - Open module settings"));
+        if (theme.modulesHelpText()) {
+            WVerticalList help = add(theme.verticalList()).pad(4).bottom().widget();
+            help.add(theme.label("Left click - Toggle module"));
+            help.add(theme.label("Right click - Open module settings"));
+        }
     }
 
     @Override
@@ -76,7 +81,7 @@ public class ModulesScreen extends TabScreen {
         w.spacing = 0;
 
         if (theme.categoryIcons()) {
-            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(category.icon)).pad(2);
+            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(category.icon.get())).pad(2);
         }
 
         c.add(w);
@@ -104,6 +109,9 @@ public class ModulesScreen extends TabScreen {
             var button = w.add(navigationButton(destination.name)).expandX().widget();
             button.action = () -> destination.openScreen(theme);
         }
+        var palette = w.add(navigationButton("Classic colors")).expandX().widget();
+        palette.tooltip = "Apply the blue and charcoal menu colors.";
+        palette.action = skin::applyClassicPalette;
         var reset = w.add(navigationButton("Reset layout")).expandX().widget();
         reset.tooltip = "Restore the category panel positions.";
         reset.action = () -> {
@@ -146,7 +154,7 @@ public class ModulesScreen extends TabScreen {
                 int count = 0;
                 for (Pair<Module, String> p : modules) {
                     if (count >= Config.get().moduleSearchCount.get() || count >= modules.size()) break;
-                    section.add(theme.module(p.getLeft(), p.getRight())).expandX();
+                    section.add(theme.module(p.getFirst(), p.getSecond())).expandX();
                     count++;
                 }
             }
@@ -175,7 +183,7 @@ public class ModulesScreen extends TabScreen {
         searchWindow = w;
 
         if (theme.categoryIcons()) {
-            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(Items.COMPASS.getDefaultStack())).pad(2);
+            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(DisplayItemUtils.toStack(Items.COMPASS))).pad(2);
         }
 
         c.add(w);
@@ -185,7 +193,7 @@ public class ModulesScreen extends TabScreen {
 
         WVerticalList l = theme.verticalList();
 
-        WTextBox text = w.add(theme.textBox("")).minWidth(140).expandX().widget();
+        WTextBox text = w.add(theme.textBox("", "Search modules...")).minWidth(140).expandX().widget();
         text.setFocused(true);
         searchTextBox = text;
         text.action = () -> {
@@ -200,12 +208,14 @@ public class ModulesScreen extends TabScreen {
     }
 
     @Override
-    public boolean keyPressed(KeyInput value) {
+    public boolean keyPressed(@NonNull KeyEvent input) {
         if (locked) return false;
 
-        boolean cntrl = MacWindowUtil.IS_MAC ? value.modifiers() == GLFW_MOD_SUPER : value.modifiers() == GLFW_MOD_CONTROL;
+        boolean ctrl = SystemUtils.IS_OS_MAC
+            ? Input.modsMatch(input.modifiers(), MOD_SUPER)
+            : Input.modsMatch(input.modifiers(), MOD_CONTROL);
 
-        if (cntrl && value.key() == GLFW_KEY_F) {
+        if (ctrl && input.key() == KEY_F) {
             if (searchWindow != null) searchWindow.setExpanded(true);
             if (searchTextBox != null) {
                 searchTextBox.setFocused(true);
@@ -215,7 +225,7 @@ public class ModulesScreen extends TabScreen {
             return true;
         }
 
-        return super.keyPressed(value);
+        return super.keyPressed(input);
     }
 
     // Favorites
@@ -231,7 +241,7 @@ public class ModulesScreen extends TabScreen {
         w.spacing = 0;
 
         if (theme.categoryIcons()) {
-            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(Items.NETHER_STAR.getDefaultStack())).pad(2);
+            w.beforeHeaderInit = wContainer -> wContainer.add(theme.item(DisplayItemUtils.toStack(Items.NETHER_STAR))).pad(2);
         }
 
         Cell<WWindow> cell = c.add(w);

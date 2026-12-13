@@ -12,10 +12,10 @@ import meteordevelopment.meteorclient.gui.utils.AlignmentX;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WPressable;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.render.color.Color;
-import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.Mth;
 
-import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT;
-import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_RIGHT;
+import static com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT;
+import static com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_RIGHT;
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class WMeteorModule extends WPressable implements MeteorWidget {
@@ -58,8 +58,8 @@ public class WMeteorModule extends WPressable implements MeteorWidget {
 
     @Override
     protected void onPressed(int button) {
-        if (button == GLFW_MOUSE_BUTTON_LEFT) module.toggle();
-        else if (button == GLFW_MOUSE_BUTTON_RIGHT) mc.setScreen(theme.moduleScreen(module));
+        if (button == MOUSE_BUTTON_LEFT) module.toggle();
+        else if (button == MOUSE_BUTTON_RIGHT) mc.gui.setScreen(theme.moduleScreen(module));
     }
 
     @Override
@@ -68,24 +68,23 @@ public class WMeteorModule extends WPressable implements MeteorWidget {
         double pad = pad();
 
         animationProgress1 += delta * 4 * (mouseOver ? 1 : -1);
-        animationProgress1 = MathHelper.clamp(animationProgress1, 0, 1);
+        animationProgress1 = Math.clamp(animationProgress1, 0, 1);
 
         animationProgress2 += delta * 6 * (module.isActive() ? 1 : -1);
-        animationProgress2 = MathHelper.clamp(animationProgress2, 0, 1);
+        animationProgress2 = Math.clamp(animationProgress2, 0, 1);
 
         Color base = theme.moduleBackground.get();
         Color accent = theme.accentColor.get();
-        double active = animationProgress2 * 0.78;
+        double active = animationProgress2 * 0.94;
         int hover = (int) (animationProgress1 * 14);
         rowColor.set(
-            Math.min(255, (int) MathHelper.lerp(active, base.r, accent.r) + hover),
-            Math.min(255, (int) MathHelper.lerp(active, base.g, accent.g) + hover),
-            Math.min(255, (int) MathHelper.lerp(active, base.b, accent.b) + hover),
-            (int) MathHelper.lerp(active, base.a, accent.a));
+            Math.min(255, (int) Mth.lerp(active, base.r, accent.r) + hover),
+            Math.min(255, (int) Mth.lerp(active, base.g, accent.g) + hover),
+            Math.min(255, (int) Mth.lerp(active, base.b, accent.b) + hover),
+            (int) Mth.lerp(active, base.a, accent.a));
         renderer.quad(x, y, width, Math.max(0, height - theme.scale(1)), rowColor);
         if (animationProgress2 > 0) {
-            Color gold = theme.favoriteColor.get();
-            rowColor.set(gold.r, gold.g, gold.b, (int) (gold.a * animationProgress2));
+            rowColor.set(220, 244, 255, (int) (200 * animationProgress2));
             double inset = theme.scale(3);
             renderer.quad(x + theme.scale(1), y + inset, theme.scale(2), Math.max(0, height - 2 * inset), rowColor);
         }

@@ -14,6 +14,14 @@ public class TickEvent {
         }
     }
 
+    public static class AfterPick extends TickEvent {
+        private static final AfterPick INSTANCE = new AfterPick();
+
+        public static AfterPick get() {
+            return INSTANCE;
+        }
+    }
+
     public static class Post extends TickEvent {
         private static final Post INSTANCE = new Post();
 

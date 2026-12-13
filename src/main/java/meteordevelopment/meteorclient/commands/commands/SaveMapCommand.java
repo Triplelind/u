@@ -11,47 +11,33 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.commands.Command;
-import meteordevelopment.meteorclient.mixin.MapTextureManagerAccessor;
-import net.minecraft.client.texture.MapTextureManager;
-import net.minecraft.command.CommandSource;
-import net.minecraft.component.DataComponentTypes;
-import net.minecraft.item.FilledMapItem;
-import net.minecraft.item.ItemStack;
-import net.minecraft.item.Items;
-import net.minecraft.item.map.MapState;
-import net.minecraft.text.Text;
-import org.jetbrains.annotations.Nullable;
-import org.lwjgl.BufferUtils;
-import org.lwjgl.PointerBuffer;
-import org.lwjgl.system.MemoryUtil;
-import org.lwjgl.util.tinyfd.TinyFileDialogs;
+import meteordevelopment.meteorclient.utils.misc.FileDialogs;
+import net.minecraft.commands.suggestions.SuggestionContext;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.MapItem;
+import net.minecraft.world.level.saveddata.maps.MapId;
+import net.minecraft.world.level.material.MapColor;
+import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
+import org.jspecify.annotations.Nullable;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 
 public class SaveMapCommand extends Command {
-    private static final SimpleCommandExceptionType MAP_NOT_FOUND = new SimpleCommandExceptionType(Text.literal("You must be holding a filled map."));
-    private static final SimpleCommandExceptionType OOPS = new SimpleCommandExceptionType(Text.literal("Something went wrong."));
-
-    private final PointerBuffer filters;
+    private static final SimpleCommandExceptionType MAP_NOT_FOUND = new SimpleCommandExceptionType(Component.literal("You must be holding a filled map."));
+    private static final SimpleCommandExceptionType OOPS = new SimpleCommandExceptionType(Component.literal("Something went wrong."));
 
     public SaveMapCommand() {
         super("save-map", "Saves a map to an image.", "sm");
-
-        filters = BufferUtils.createPointerBuffer(1);
-
-        ByteBuffer pngFilter = MemoryUtil.memASCII("*.png");
-
-        filters.put(pngFilter);
-        filters.rewind();
     }
 
     @Override
-    public void build(LiteralArgumentBuilder<CommandSource> builder) {
-        builder.executes(context -> {
+    public void build(LiteralArgumentBuilder<SuggestionContext> builder) {
+        builder.executes(_ -> {
             saveMap(128);
 
             return SINGLE_SUCCESS;
@@ -65,55 +51,40 @@ public class SaveMapCommand extends Command {
     @SuppressWarnings("deprecation") // Use of NativeImage#makePixelArray
     private void saveMap(int scale) throws CommandSyntaxException {
         ItemStack map = getMap();
-        MapState state = getMapState();
-        if (map == null || state == null) throw MAP_NOT_FOUND.create();
+        if (map == null) throw MAP_NOT_FOUND.create();
+        MapId mapId = map.get(DataComponents.MAP_ID);
+        if (mapId == null) throw MAP_NOT_FOUND.create();
+        MapItemSavedData state = MapItem.getSavedData(mapId, mc.level);
+        if (state == null) throw MAP_NOT_FOUND.create();
 
-        File path = getPath();
-        if (path == null) throw OOPS.create();
+        FileDialogs.saveFile("png", selectedFile -> {
+            String str = selectedFile.getPath();
+            if (!str.endsWith(".png")) str += ".png";
+            File path = new File(str);
 
-        MapTextureManagerAccessor textureManager = (MapTextureManagerAccessor) mc.gameRenderer.getClient().getMapTextureManager();
-        MapTextureManager.MapTexture texture = textureManager.meteor$invokeGetMapTexture(map.get(DataComponentTypes.MAP_ID), state);
-        if (texture.texture.getImage() == null) throw OOPS.create();
-
-        try {
-            if (scale == 128) texture.texture.getImage().writeTo(path);
-            else {
-                int[] data = texture.texture.getImage().makePixelArray();
+            try {
                 BufferedImage image = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB);
-                image.setRGB(0, 0, image.getWidth(), image.getHeight(), data, 0, 128);
+                for (int i = 0; i < state.colors.length; i++) {
+                    image.setRGB(i % 128, i / 128, MapColor.getColorFromPackedId(state.colors[i]));
+                }
 
-                BufferedImage scaledImage = new BufferedImage(scale, scale, 2);
+                BufferedImage scaledImage = new BufferedImage(scale, scale, BufferedImage.TYPE_INT_ARGB);
                 scaledImage.createGraphics().drawImage(image, 0, 0, scale, scale, null);
 
                 ImageIO.write(scaledImage, "png", path);
+            } catch (IOException e) {
+                error("Error writing map texture");
+                MeteorClient.LOG.error(e.toString());
             }
-        } catch (IOException e) {
-            error("Error writing map texture");
-            MeteorClient.LOG.error(e.toString());
-        }
-    }
-
-    private @Nullable MapState getMapState() {
-        ItemStack map = getMap();
-        if (map == null) return null;
-
-        return FilledMapItem.getMapState(map.get(DataComponentTypes.MAP_ID), mc.world);
-    }
-
-    private @Nullable File getPath() {
-        String path = TinyFileDialogs.tinyfd_saveFileDialog("Save image", null, filters, null);
-        if (path == null) return null;
-        if (!path.endsWith(".png")) path += ".png";
-
-        return new File(path);
+        });
     }
 
     private @Nullable ItemStack getMap() {
-        ItemStack itemStack = mc.player.getMainHandStack();
-        if (itemStack.getItem() == Items.FILLED_MAP) return itemStack;
+        ItemStack itemStack = mc.player.getMainHandItem();
+        if (itemStack.has(DataComponents.MAP_ID)) return itemStack;
 
-        itemStack = mc.player.getOffHandStack();
-        if (itemStack.getItem() == Items.FILLED_MAP) return itemStack;
+        itemStack = mc.player.getOffhandItem();
+        if (itemStack.has(DataComponents.MAP_ID)) return itemStack;
 
         return null;
     }

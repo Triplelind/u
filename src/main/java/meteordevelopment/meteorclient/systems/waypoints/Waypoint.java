@@ -12,11 +12,11 @@ import meteordevelopment.meteorclient.utils.misc.ISerializable;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.Dimension;
-import net.minecraft.client.texture.AbstractTexture;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.nbt.NbtElement;
-import net.minecraft.util.Uuids;
-import net.minecraft.util.math.BlockPos;
+import net.minecraft.client.renderer.texture.TextureHandle;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 
 import java.util.Map;
 import java.util.Objects;
@@ -44,7 +44,7 @@ public class Waypoint implements ISerializable<Waypoint> {
         .description("The icon of the waypoint.")
         .defaultValue("Square")
         .supplier(() -> Waypoints.BUILTIN_ICONS)
-        .onChanged(v -> validateIcon())
+        .onChanged(_ -> validateIcon())
         .build()
     );
 
@@ -79,7 +79,7 @@ public class Waypoint implements ISerializable<Waypoint> {
     public Setting<BlockPos> pos = sgPosition.add(new BlockPosSetting.Builder()
         .name("location")
         .description("The location of the waypoint.")
-        .defaultValue(BlockPos.ORIGIN)
+        .defaultValue(BlockPos.ZERO)
         .build()
     );
 
@@ -125,17 +125,17 @@ public class Waypoint implements ISerializable<Waypoint> {
         createdAt = System.currentTimeMillis();
     }
 
-    public Waypoint(NbtElement tag) {
-        NbtCompound nbt = (NbtCompound) tag;
+    public Waypoint(Tag tag) {
+        CompoundTag nbt = (CompoundTag) tag;
 
-        uuid = nbt.get("uuid", Uuids.INT_STREAM_CODEC).orElse(UUID.randomUUID());
+        uuid = nbt.read("uuid", UUIDUtil.CODEC).orElse(UUID.randomUUID());
         createdAt = System.currentTimeMillis();
 
         fromTag(nbt);
     }
 
     public void renderIcon(double x, double y, double a, double size) {
-        AbstractTexture texture = Waypoints.get().icons.get(icon.get());
+        TextureHandle texture = Waypoints.get().icons.get(icon.get());
         if (texture == null) return;
 
         int preA = color.get().a;
@@ -143,7 +143,7 @@ public class Waypoint implements ISerializable<Waypoint> {
 
         Renderer2D.TEXTURE.begin();
         Renderer2D.TEXTURE.texQuad(x, y, size, size, color.get());
-        Renderer2D.TEXTURE.render(texture.getGlTextureView(), texture.getSampler());
+        Renderer2D.TEXTURE.render(texture.textureView(), texture.sampler());
 
         color.get().a = preA;
     }
@@ -170,9 +170,9 @@ public class Waypoint implements ISerializable<Waypoint> {
     }
 
     private void validateIcon() {
-        Map<String, AbstractTexture> icons = Waypoints.get().icons;
+        Map<String, TextureHandle> icons = Waypoints.get().icons;
 
-        AbstractTexture texture = icons.get(icon.get());
+        TextureHandle texture = icons.get(icon.get());
         if (texture == null && !icons.isEmpty()) {
             icon.set(icons.keySet().iterator().next());
         }
@@ -180,7 +180,7 @@ public class Waypoint implements ISerializable<Waypoint> {
 
     public static class Builder {
         private String name = "", icon = "";
-        private BlockPos pos = BlockPos.ORIGIN;
+        private BlockPos pos = BlockPos.ZERO;
         private Dimension dimension = Dimension.Overworld;
 
         public Builder name(String name) {
@@ -216,17 +216,17 @@ public class Waypoint implements ISerializable<Waypoint> {
     }
 
     @Override
-    public NbtCompound toTag() {
-        NbtCompound tag = new NbtCompound();
+    public CompoundTag toTag() {
+        CompoundTag tag = new CompoundTag();
 
-        tag.put("uuid", Uuids.INT_STREAM_CODEC, uuid);
+        tag.store("uuid", UUIDUtil.CODEC, uuid);
         tag.put("settings", settings.toTag());
 
         return tag;
     }
 
     @Override
-    public Waypoint fromTag(NbtCompound tag) {
+    public Waypoint fromTag(CompoundTag tag) {
         if (tag.contains("settings")) {
             settings.fromTag(tag.getCompoundOrEmpty("settings"));
         }

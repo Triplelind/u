@@ -28,22 +28,25 @@ import meteordevelopment.meteorclient.utils.render.RenderUtils;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.component.type.ItemEnchantmentsComponent;
-import net.minecraft.enchantment.Enchantment;
-import net.minecraft.enchantment.EnchantmentHelper;
-import net.minecraft.enchantment.Enchantments;
-import net.minecraft.entity.*;
-import net.minecraft.entity.decoration.ItemFrameEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.entity.vehicle.TntMinecartEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.registry.RegistryKey;
-import net.minecraft.registry.entry.RegistryEntry;
-import net.minecraft.registry.tag.EnchantmentTags;
-import net.minecraft.util.math.MathHelper;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.GameMode;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.core.Holder;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.EnchantmentTags;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3d;
+import org.joml.Vector2d;
 
 import java.util.*;
 
@@ -58,7 +61,7 @@ public class Nametags extends Module {
     private final Setting<Set<EntityType<?>>> entities = sgGeneral.add(new EntityTypeListSetting.Builder()
         .name("entities")
         .description("Select entities to draw nametags on.")
-        .defaultValue(EntityType.PLAYER, EntityType.ITEM)
+        .defaultValue(EntityTypes.PLAYER, EntityTypes.ITEM)
         .build()
     );
 
@@ -91,30 +94,10 @@ public class Nametags extends Module {
         .build()
     );
 
-    private final Setting<Boolean> culling = sgGeneral.add(new BoolSetting.Builder()
-        .name("culling")
-        .description("Only render a certain number of nametags at a certain distance.")
-        .defaultValue(false)
-        .build()
-    );
-
-    private final Setting<Double> maxCullRange = sgGeneral.add(new DoubleSetting.Builder()
-        .name("culling-range")
-        .description("Only render nametags within this distance of your player.")
-        .defaultValue(20)
-        .min(0)
-        .sliderMax(200)
-        .visible(culling::get)
-        .build()
-    );
-
-    private final Setting<Integer> maxCullCount = sgGeneral.add(new IntSetting.Builder()
-        .name("culling-count")
-        .description("Only render this many nametags.")
-        .defaultValue(50)
-        .min(1)
-        .sliderRange(1, 100)
-        .visible(culling::get)
+    private final Setting<Boolean> offscreenPlayers = sgGeneral.add(new BoolSetting.Builder()
+        .name("offscreen-players")
+        .description("Shows players outside the camera view at the screen edge. Players in the same direction share a count.")
+        .defaultValue(true)
         .build()
     );
 
@@ -195,7 +178,7 @@ public class Nametags extends Module {
         .build()
     );
 
-    private final Setting<Set<RegistryKey<Enchantment>>> shownEnchantments = sgPlayers.add(new EnchantmentListSetting.Builder()
+    private final Setting<Set<ResourceKey<Enchantment>>> shownEnchantments = sgPlayers.add(new EnchantmentListSetting.Builder()
         .name("shown-enchantments")
         .description("The enchantments that are shown on nametags.")
         .visible(() -> displayItems.get() && displayEnchants.get())
@@ -301,8 +284,17 @@ public class Nametags extends Module {
 
     private final Vector3d pos = new Vector3d();
     private final double[] itemWidths = new double[6];
+    private final ItemStack[] equipment = new ItemStack[6];
+    private final int[] enchantCounts = new int[6];
 
     private final List<Entity> entityList = new ArrayList<>();
+    private static final int EDGE_SLOTS = 5;
+    private static final int EDGE_INSET = 12;
+    private final int[] edgeCounts = new int[4 * EDGE_SLOTS];
+    private final Player[] edgePlayers = new Player[edgeCounts.length];
+    private final Vector2d edgeAnchor = new Vector2d();
+    private final Vector2d edgeDirection = new Vector2d();
+    private int renderedCount;
 
     public Nametags() {
         super(Categories.Render, "nametags", "Displays customizable nametags above players, items and other entities.");
@@ -327,138 +319,187 @@ public class Nametags extends Module {
         entityList.clear();
 
         boolean freecamNotActive = !Modules.get().isActive(Freecam.class);
-        boolean notThirdPerson = mc.options.getPerspective().isFirstPerson();
-        Vec3d cameraPos = mc.gameRenderer.getCamera().getCameraPos();
+        boolean notThirdPerson = mc.options.getCameraType().isFirstPerson();
+        Vec3 cameraPos = mc.gameRenderer.mainCamera().position();
 
-        for (Entity entity : mc.world.getEntities()) {
+        for (Entity entity : mc.level.entitiesForRendering()) {
             EntityType<?> type = entity.getType();
             if (!entities.get().contains(type)) continue;
 
-            if (type == EntityType.PLAYER) {
+            if (type == EntityTypes.PLAYER) {
                 if ((ignoreSelf.get() || (freecamNotActive && notThirdPerson)) && entity == mc.player) continue;
-                if (EntityUtils.getGameMode((PlayerEntity) entity) == null && ignoreBots.get()) continue;
-                if (Friends.get().isFriend((PlayerEntity) entity) && ignoreFriends.get()) continue;
+                if (ignoreBots.get() && EntityUtils.getGameMode((Player) entity) == null) continue;
+                if (ignoreFriends.get() && Friends.get().isFriend((Player) entity)) continue;
             }
 
-            if (!culling.get() || PlayerUtils.isWithinCamera(entity, maxCullRange.get())) {
-                entityList.add(entity);
-            }
+            entityList.add(entity);
         }
 
-        entityList.sort(Comparator.comparing(e -> e.squaredDistanceTo(cameraPos)));
+        entityList.sort(Comparator.<Entity>comparingDouble(e -> e.distanceToSqr(cameraPos)).thenComparingInt(Entity::getId));
+    }
+
+    @Override
+    public void onDeactivate() {
+        entityList.clear();
+        Arrays.fill(equipment, null);
+        Arrays.fill(edgePlayers, null);
+        renderedCount = 0;
     }
 
     @EventHandler
     private void onRender2D(Render2DEvent event) {
-        int count = getRenderCount();
+        renderedCount = 0;
         boolean shadow = Config.get().customFont.get();
+        double tagScale = scale.get();
+        int width = mc.getWindow().getWidth(), height = mc.getWindow().getHeight();
+        boolean drawEdges = offscreenPlayers.get();
+        Arrays.fill(edgeCounts, 0);
+        Arrays.fill(edgePlayers, null);
 
-        for (int i = count - 1; i > -1; i--) {
+        for (int i = entityList.size() - 1; i >= 0; i--) {
             Entity entity = entityList.get(i);
+            if (entity.isRemoved() || entity.level() != mc.level) continue;
+            if (entity instanceof ItemFrame frame && frame.getItem().isEmpty()) continue;
+            if (entity instanceof ItemEntity item && item.getItem().isEmpty()) continue;
 
             Utils.set(pos, entity, event.tickDelta);
             pos.add(0, getHeight(entity), 0);
+            double worldX = pos.x, worldY = pos.y, worldZ = pos.z;
+            boolean projected = NametagUtils.to2D(pos, tagScale) && Double.isFinite(pos.x) && Double.isFinite(pos.y);
 
-            EntityType<?> type = entity.getType();
+            if (drawEdges && entity instanceof Player player
+                && (!projected || pos.x < 0 || pos.x > width || pos.y < 0 || pos.y > height)) {
+                if (NametagUtils.to2DPointEdge(projected, pos, worldX, worldY, worldZ, EDGE_INSET, edgeAnchor, edgeDirection)) {
+                    collectEdgePlayer(player, width, height);
+                }
+            } else if (projected) drawTag(event, entity, shadow);
+        }
 
-            if (NametagUtils.to2D(pos, scale.get())) {
-                if (type == EntityType.PLAYER) renderNametagPlayer(event, (PlayerEntity) entity, shadow);
-                else if (type == EntityType.ITEM) renderNametagItem(((ItemEntity) entity).getStack(), shadow);
-                else if (type == EntityType.ITEM_FRAME || type == EntityType.GLOW_ITEM_FRAME)
-                    renderNametagItem(((ItemFrameEntity) entity).getHeldItemStack(), shadow);
-                else if (type == EntityType.TNT) renderTntNametag(ticksToTime(((TntEntity) entity).getFuse()), shadow);
-                else if (type == EntityType.TNT_MINECART && ((TntMinecartEntity) entity).isPrimed())
-                    renderTntNametag(ticksToTime(((TntMinecartEntity) entity).getFuseTicks()), shadow);
-                else if (entity instanceof LivingEntity) renderGenericLivingNametag((LivingEntity) entity, shadow);
-                else renderGenericNametag(entity, shadow);
-            }
+        if (drawEdges) drawEdgePlayers(event, width, height, shadow);
+    }
+
+    private void collectEdgePlayer(Player player, int width, int height) {
+        double horizontal = Math.abs(edgeDirection.x) / (width / 2.0 - EDGE_INSET);
+        double vertical = Math.abs(edgeDirection.y) / (height / 2.0 - EDGE_INSET);
+        boolean side = horizontal >= vertical;
+        int edge = side ? (edgeDirection.x < 0 ? 0 : 1) : (edgeDirection.y < 0 ? 2 : 3);
+        double along = side ? edgeAnchor.y / height : edgeAnchor.x / width;
+        int slot = edge * EDGE_SLOTS + Math.clamp((int) (along * EDGE_SLOTS), 0, EDGE_SLOTS - 1);
+        if (edgeCounts[slot]++ == 0) edgePlayers[slot] = player;
+    }
+
+    private void drawEdgePlayers(Render2DEvent event, int width, int height, boolean shadow) {
+        TextRenderer text = TextRenderer.get();
+        for (int slot = 0; slot < edgeCounts.length; slot++) {
+            int count = edgeCounts[slot];
+            if (count == 0) continue;
+
+            int edge = slot / EDGE_SLOTS;
+            double along = (slot % EDGE_SLOTS + 0.5) / EDGE_SLOTS;
+            String label = switch (edge) {
+                case 0 -> "< ";
+                case 1 -> "> ";
+                case 2 -> "^ ";
+                default -> "v ";
+            };
+            label += count == 1 ? edgePlayers[slot].getName().getString() : count + " players";
+
+            double labelWidth = text.getWidth(label, shadow);
+            double labelHeight = text.getHeight(shadow);
+            double x = switch (edge) {
+                case 0 -> EDGE_INSET;
+                case 1 -> width - EDGE_INSET - labelWidth;
+                default -> Math.clamp(width * along - labelWidth / 2, EDGE_INSET, Math.max(EDGE_INSET, width - EDGE_INSET - labelWidth));
+            };
+            double y = switch (edge) {
+                case 2 -> EDGE_INSET;
+                case 3 -> height - EDGE_INSET - labelHeight;
+                default -> height * along - labelHeight / 2;
+            };
+
+            pos.set(x, y, 0);
+            NametagUtils.scale = 1;
+            NametagUtils.begin(pos, event.graphics);
+            drawBg(0, 0, labelWidth, labelHeight);
+            text.beginBig(event.graphics);
+            text.render(label, 0, 0, nameColor.get(), shadow);
+            text.end();
+            NametagUtils.end(event.graphics);
+            renderedCount += count;
         }
     }
 
-    private int getRenderCount() {
-        int count = culling.get() ? maxCullCount.get() : entityList.size();
-        count = MathHelper.clamp(count, 0, entityList.size());
-
-        return count;
+    private void drawTag(Render2DEvent event, Entity entity, boolean shadow) {
+        switch (entity) {
+            case Player player -> renderNametagPlayer(event, player, shadow);
+            case ItemEntity item -> renderNametagItem(event.graphics, item.getItem(), shadow);
+            case ItemFrame itemFrame -> renderNametagItem(event.graphics, itemFrame.getItem(), shadow);
+            case PrimedTnt tnt -> renderTntNametag(event.graphics, ticksToTime(tnt.getFuse()), shadow);
+            case MinecartTNT minecartTNT -> renderTntNametag(event.graphics, ticksToTime(minecartTNT.getFuse()), shadow);
+            case LivingEntity living -> renderGenericLivingNametag(event.graphics, living, shadow);
+            default -> renderGenericNametag(event.graphics, entity, shadow);
+        }
+        renderedCount++;
     }
 
     @Override
     public String getInfoString() {
-        return Integer.toString(getRenderCount());
+        return Integer.toString(renderedCount);
     }
 
     private double getHeight(Entity entity) {
         double height = entity.getEyeHeight(entity.getPose());
 
-        if (entity.getType() == EntityType.ITEM || entity.getType() == EntityType.ITEM_FRAME || entity.getType() == EntityType.GLOW_ITEM_FRAME) height += 0.2;
+        if (entity.getType() == EntityTypes.ITEM || entity.getType() == EntityTypes.ITEM_FRAME || entity.getType() == EntityTypes.GLOW_ITEM_FRAME)
+            height += 0.2;
         else height += 0.5;
 
         return height;
     }
 
-    private void renderNametagPlayer(Render2DEvent event, PlayerEntity player, boolean shadow) {
+    private void renderNametagPlayer(Render2DEvent event, Player player, boolean shadow) {
         TextRenderer text = TextRenderer.get();
-        NametagUtils.begin(pos, event.drawContext);
+        NametagUtils.begin(pos, event.graphics);
 
-        // Gamemode
-        GameMode gm = EntityUtils.getGameMode(player);
-        String gmText = "BOT";
-        if (gm != null) {
-            gmText = switch (gm) {
-                case SPECTATOR -> "Sp";
-                case SURVIVAL -> "S";
-                case CREATIVE -> "C";
-                case ADVENTURE -> "A";
+        String gmText = null;
+        if (displayGameMode.get()) {
+            GameType gm = EntityUtils.getGameMode(player);
+            gmText = gm == null ? "[BOT] " : switch (gm) {
+                case SPECTATOR -> "[Sp] ";
+                case SURVIVAL -> "[S] ";
+                case CREATIVE -> "[C] ";
+                case ADVENTURE -> "[A] ";
             };
         }
 
-        gmText = "[" + gmText + "] ";
-
-        // Name
         String name;
         Color nameColor = PlayerUtils.getPlayerColor(player, this.nameColor.get());
-
         if (player == mc.player) name = Modules.get().get(NameProtect.class).getName(player.getName().getString());
-        else {
-            if (displayPrefix.get()) name = player.getDisplayName().getString();
-            else name = player.getName().getString();
+        else name = (displayPrefix.get() ? player.getDisplayName() : player.getName()).getString();
+
+        String healthText = null;
+        Color healthColor = GREEN;
+        if (displayHealth.get()) {
+            float absorption = player.getAbsorptionAmount();
+            int health = Math.round(player.getHealth() + absorption);
+            double percentage = health / (player.getMaxHealth() + absorption);
+            healthText = " " + health;
+            if (percentage <= 0.333) healthColor = RED;
+            else if (percentage <= 0.666) healthColor = AMBER;
         }
 
-        // Health
-        float absorption = player.getAbsorptionAmount();
-        int health = Math.round(player.getHealth() + absorption);
-        double healthPercentage = health / (player.getMaxHealth() + absorption);
+        String pingText = displayPing.get() ? " [" + EntityUtils.getPing(player) + "ms]" : null;
+        String distText = null;
+        if (displayDistance.get() && (player != mc.getCameraEntity() || Modules.get().isActive(Freecam.class))) {
+            double dist = Math.round(PlayerUtils.distanceToCamera(player) * 10.0) / 10.0;
+            distText = " " + dist + "m";
+        }
 
-        String healthText = " " + health;
-        Color healthColor;
-
-        if (healthPercentage <= 0.333) healthColor = RED;
-        else if (healthPercentage <= 0.666) healthColor = AMBER;
-        else healthColor = GREEN;
-
-        // Ping
-        int ping = EntityUtils.getPing(player);
-        String pingText = " [" + ping + "ms]";
-
-        // Distance
-        double dist = Math.round(PlayerUtils.distanceToCamera(player) * 10.0) / 10.0;
-        String distText = " " + dist + "m";
-
-        // Calc widths
-        double gmWidth = text.getWidth(gmText, shadow);
-        double nameWidth = text.getWidth(name, shadow);
-        double healthWidth = text.getWidth(healthText, shadow);
-        double pingWidth = text.getWidth(pingText, shadow);
-        double distWidth = text.getWidth(distText, shadow);
-
-        double width = nameWidth;
-
-        boolean renderPlayerDistance = player != mc.getCameraEntity() || Modules.get().isActive(Freecam.class);
-
-        if (displayHealth.get()) width += healthWidth;
-        if (displayGameMode.get()) width += gmWidth;
-        if (displayPing.get()) width += pingWidth;
-        if (displayDistance.get() && renderPlayerDistance) width += distWidth;
+        double width = text.getWidth(name, shadow);
+        if (gmText != null) width += text.getWidth(gmText, shadow);
+        if (healthText != null) width += text.getWidth(healthText, shadow);
+        if (pingText != null) width += text.getWidth(pingText, shadow);
+        if (distText != null) width += text.getWidth(distText, shadow);
 
         double widthHalf = width / 2;
         double heightDown = text.getHeight(shadow);
@@ -466,18 +507,18 @@ public class Nametags extends Module {
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
         // Render texts
-        text.beginBig();
+        text.beginBig(event.graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
-        if (displayGameMode.get()) hX = text.render(gmText, hX, hY, gamemodeColor.get(), shadow);
+        if (gmText != null) hX = text.render(gmText, hX, hY, gamemodeColor.get(), shadow);
         hX = text.render(name, hX, hY, nameColor, shadow);
 
-        if (displayHealth.get()) hX = text.render(healthText, hX, hY, healthColor, shadow);
-        if (displayPing.get()) hX = text.render(pingText, hX, hY, pingColor.get(), shadow);
-        if (displayDistance.get() && renderPlayerDistance) {
+        if (healthText != null) hX = text.render(healthText, hX, hY, healthColor, shadow);
+        if (pingText != null) hX = text.render(pingText, hX, hY, pingColor.get(), shadow);
+        if (distText != null) {
             switch (distanceColorMode.get()) {
-                case Flat ->  text.render(distText, hX, hY, distanceColor.get(), shadow);
+                case Flat -> text.render(distText, hX, hY, distanceColor.get(), shadow);
                 case Gradient -> text.render(distText, hX, hY, EntityUtils.getColorFromDistance(player), shadow);
             }
         }
@@ -486,31 +527,32 @@ public class Nametags extends Module {
 
         if (displayItems.get()) {
             // Item calc
-            Arrays.fill(itemWidths, 0);
             boolean hasItems = false;
-            int maxEnchantCount = 0;
+            boolean skipEmpty = ignoreEmpty.get();
+            boolean showEnchants = displayEnchants.get();
 
             for (int i = 0; i < 6; i++) {
                 ItemStack itemStack = getItem(player, i);
+                equipment[i] = itemStack;
+                boolean empty = itemStack.isEmpty();
+                itemWidths[i] = skipEmpty && empty ? 0 : 32 + itemSpacing.get();
+                enchantCounts[i] = 0;
+                if (empty) continue;
 
-                // Setting up widths
-                if (itemWidths[i] == 0 && (!ignoreEmpty.get() || !itemStack.isEmpty()))
-                    itemWidths[i] = 32 + itemSpacing.get();
-
-                if (!itemStack.isEmpty()) hasItems = true;
-
-                if (displayEnchants.get()) {
-                    ItemEnchantmentsComponent enchantments = EnchantmentHelper.getEnchantments(itemStack);
+                hasItems = true;
+                if (showEnchants) {
+                    ItemEnchantments enchantments = EnchantmentHelper.getEnchantmentsForCrafting(itemStack);
 
                     int size = 0;
-                    for (RegistryEntry<Enchantment> enchantment : enchantments.getEnchantments()) {
-                        if (enchantment.getKey().isPresent() && !shownEnchantments.get().contains(enchantment.getKey().get())) continue;
+                    for (Holder<Enchantment> enchantment : enchantments.keySet()) {
+                        if (enchantment.unwrapKey().isPresent() && !shownEnchantments.get().contains(enchantment.unwrapKey().get()))
+                            continue;
                         String enchantName = Utils.getEnchantSimpleName(enchantment, enchantLength.get()) + " " + enchantments.getLevel(enchantment);
                         itemWidths[i] = Math.max(itemWidths[i], (text.getWidth(enchantName, shadow) / 2));
                         size++;
                     }
 
-                    maxEnchantCount = Math.max(maxEnchantCount, size);
+                    enchantCounts[i] = size;
                 }
             }
 
@@ -524,32 +566,37 @@ public class Nametags extends Module {
 
             // Rendering items and enchants
             for (int i = 0; i < 6; i++) {
-                ItemStack stack = getItem(player, i);
+                ItemStack stack = equipment[i];
+                if (stack.isEmpty()) {
+                    x += itemWidths[i];
+                    continue;
+                }
 
-                RenderUtils.drawItem(event.drawContext, stack, (int) x, (int) y, 2, true, null, false);
+                RenderUtils.drawItem(event.graphics, stack, (int) x, (int) y, 2, true, null, false);
 
-                if (stack.isDamageable() && itemDurability.get() != Durability.None) {
-                    text.begin(0.75, false, true);
+                if (stack.isDamageableItem() && itemDurability.get() != Durability.None) {
+                    text.begin(event.graphics, 0.75, false, true);
 
                     String damageText = switch (itemDurability.get()) {
-                        case Percentage -> String.format("%.0f%%", ((stack.getMaxDamage() - stack.getDamage()) * 100f) / (float) stack.getMaxDamage());
-                        case Total -> Integer.toString(stack.getMaxDamage() - stack.getDamage());
+                        case Percentage ->
+                            String.format("%.0f%%", ((stack.getMaxDamage() - stack.getDamageValue()) * 100f) / stack.getMaxDamage());
+                        case Total -> Integer.toString(stack.getMaxDamage() - stack.getDamageValue());
                         default -> "err";
                     };
-                    Color damageColor = new Color(stack.getItemBarColor());
+                    Color damageColor = new Color(stack.getBarColor());
 
                     text.render(damageText, (int) x, (int) y, damageColor.a(255), true);
                     text.end();
                 }
 
-                if (maxEnchantCount > 0 && displayEnchants.get()) {
-                    text.begin(0.5 * enchantTextScale.get(), false, true);
+                if (enchantCounts[i] > 0) {
+                    text.begin(event.graphics, 0.5 * enchantTextScale.get(), false, true);
 
-                    ItemEnchantmentsComponent enchantments = EnchantmentHelper.getEnchantments(stack);
-                    Object2IntMap<RegistryEntry<Enchantment>> enchantmentsToShow = new Object2IntOpenHashMap<>();
+                    ItemEnchantments enchantments = EnchantmentHelper.getEnchantmentsForCrafting(stack);
+                    Object2IntMap<Holder<Enchantment>> enchantmentsToShow = new Object2IntOpenHashMap<>();
 
-                    for (RegistryEntry<Enchantment> enchantment : enchantments.getEnchantments()) {
-                        if (enchantment.matches(shownEnchantments.get()::contains)) {
+                    for (Holder<Enchantment> enchantment : enchantments.keySet()) {
+                        if (enchantment.is(shownEnchantments.get()::contains)) {
                             enchantmentsToShow.put(enchantment, enchantments.getLevel(enchantment));
                         }
                     }
@@ -564,11 +611,11 @@ public class Nametags extends Module {
 
                     double enchantX;
 
-                    for (Object2IntMap.Entry<RegistryEntry<Enchantment>> entry : Object2IntMaps.fastIterable(enchantmentsToShow)) {
+                    for (Object2IntMap.Entry<Holder<Enchantment>> entry : Object2IntMaps.fastIterable(enchantmentsToShow)) {
                         String enchantName = Utils.getEnchantSimpleName(entry.getKey(), enchantLength.get()) + " " + entry.getIntValue();
 
                         Color enchantColor = WHITE;
-                        if (entry.getKey().isIn(EnchantmentTags.CURSE)) enchantColor = RED;
+                        if (entry.getKey().is(EnchantmentTags.CURSE)) enchantColor = RED;
 
                         enchantX = switch (enchantPos.get()) {
                             case Above -> x + (aW / 2) - (text.getWidth(enchantName, shadow) / 2);
@@ -587,14 +634,14 @@ public class Nametags extends Module {
             }
         } else if (displayEnchants.get()) displayEnchants.set(false);
 
-        NametagUtils.end(event.drawContext);
+        NametagUtils.end(event.graphics);
     }
 
-    private void renderNametagItem(ItemStack stack, boolean shadow) {
+    private void renderNametagItem(GuiGraphicsExtractor graphics, ItemStack stack, boolean shadow) {
         if (stack.isEmpty()) return;
 
         TextRenderer text = TextRenderer.get();
-        NametagUtils.begin(pos);
+        NametagUtils.begin(pos, graphics);
 
         String name = Names.get(stack);
         String count = " x" + stack.getCount();
@@ -609,7 +656,7 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig();
+        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -617,15 +664,15 @@ public class Nametags extends Module {
         if (itemCount.get()) text.render(count, hX, hY, GOLD, shadow);
         text.end();
 
-        NametagUtils.end();
+        NametagUtils.end(graphics);
     }
 
-    private void renderGenericLivingNametag(LivingEntity entity, boolean shadow) {
+    private void renderGenericLivingNametag(GuiGraphicsExtractor graphics, LivingEntity entity, boolean shadow) {
         TextRenderer text = TextRenderer.get();
-        NametagUtils.begin(pos);
+        NametagUtils.begin(pos, graphics);
 
         //Name
-        String nameText = entity.getType().getName().getString();
+        String nameText = entity.getType().getDescription().getString();
         nameText += " ";
 
         //Health
@@ -649,7 +696,7 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig();
+        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -657,15 +704,15 @@ public class Nametags extends Module {
         text.render(healthText, hX, hY, healthColor, shadow);
         text.end();
 
-        NametagUtils.end();
+        NametagUtils.end(graphics);
     }
 
-    private void renderGenericNametag(Entity entity, boolean shadow) {
+    private void renderGenericNametag(GuiGraphicsExtractor graphics, Entity entity, boolean shadow) {
         TextRenderer text = TextRenderer.get();
-        NametagUtils.begin(pos);
+        NametagUtils.begin(pos, graphics);
 
         //Name
-        String nameText = entity.getType().getName().getString();
+        String nameText = entity.getType().getDescription().getString();
 
         double nameWidth = text.getWidth(nameText, shadow);
         double heightDown = text.getHeight(shadow);
@@ -673,19 +720,19 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, nameWidth, heightDown);
 
-        text.beginBig();
+        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
         text.render(nameText, hX, hY, nameColor.get(), shadow);
         text.end();
 
-        NametagUtils.end();
+        NametagUtils.end(graphics);
     }
 
-    private void renderTntNametag(String fuseText, boolean shadow) {
+    private void renderTntNametag(GuiGraphicsExtractor graphics, String fuseText, boolean shadow) {
         TextRenderer text = TextRenderer.get();
-        NametagUtils.begin(pos);
+        NametagUtils.begin(pos, graphics);
 
         double width = text.getWidth(fuseText, shadow);
         double heightDown = text.getHeight(shadow);
@@ -694,24 +741,24 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig();
+        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
         text.render(fuseText, hX, hY, nameColor.get(), shadow);
         text.end();
 
-        NametagUtils.end();
+        NametagUtils.end(graphics);
     }
 
-    private ItemStack getItem(PlayerEntity entity, int index) {
+    private ItemStack getItem(Player entity, int index) {
         return switch (index) {
-            case 0 -> entity.getMainHandStack();
-            case 1 -> entity.getEquippedStack(EquipmentSlot.HEAD);
-            case 2 -> entity.getEquippedStack(EquipmentSlot.CHEST);
-            case 3 -> entity.getEquippedStack(EquipmentSlot.LEGS);
-            case 4 -> entity.getEquippedStack(EquipmentSlot.FEET);
-            case 5 -> entity.getOffHandStack();
+            case 0 -> entity.getMainHandItem();
+            case 1 -> entity.getItemBySlot(EquipmentSlot.HEAD);
+            case 2 -> entity.getItemBySlot(EquipmentSlot.CHEST);
+            case 3 -> entity.getItemBySlot(EquipmentSlot.LEGS);
+            case 4 -> entity.getItemBySlot(EquipmentSlot.FEET);
+            case 5 -> entity.getOffhandItem();
             default -> ItemStack.EMPTY;
         };
     }
@@ -743,6 +790,6 @@ public class Nametags extends Module {
     }
 
     public boolean playerNametags() {
-        return isActive() && entities.get().contains(EntityType.PLAYER);
+        return isActive() && entities.get().contains(EntityTypes.PLAYER);
     }
 }

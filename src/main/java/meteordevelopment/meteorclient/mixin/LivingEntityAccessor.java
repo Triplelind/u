@@ -5,24 +5,31 @@
 
 package meteordevelopment.meteorclient.mixin;
 
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.fluid.Fluid;
-import net.minecraft.registry.tag.TagKey;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.core.Holder;
+import java.util.List;
+import net.minecraft.network.syncher.EntityDataAccessor;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
 @Mixin(LivingEntity.class)
 public interface LivingEntityAccessor {
-    @Invoker("swimUpward")
-    void meteor$swimUpwards(TagKey<Fluid> fluid);
+    @Accessor("DATA_LIVING_ENTITY_FLAGS")
+    static EntityDataAccessor<Byte> meteor$getLivingFlags() {
+        throw new AssertionError();
+    }
+
+    @Invoker("jumpInLiquid")
+    void meteor$swimUpwards(List<Holder<Fluid>> fluid);
 
     @Accessor("jumping")
     boolean meteor$isJumping();
 
-    @Accessor("jumpingCooldown")
+    @Accessor("noJumpDelay")
     int meteor$getJumpCooldown();
 
-    @Accessor("jumpingCooldown")
+    @Accessor("noJumpDelay")
     void meteor$setJumpCooldown(int cooldown);
 }

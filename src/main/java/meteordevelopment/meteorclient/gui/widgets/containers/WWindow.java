@@ -10,14 +10,13 @@ import meteordevelopment.meteorclient.gui.utils.Cell;
 import meteordevelopment.meteorclient.gui.utils.WindowConfig;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WTriangle;
-import net.minecraft.client.gui.Click;
-import net.minecraft.util.math.MathHelper;
+import net.minecraft.client.input.MouseButtonEvent;
 
 import java.util.function.Consumer;
 
+import static com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_RIGHT;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowHeight;
 import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
-import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_RIGHT;
 
 public abstract class WWindow extends WVerticalList {
     public double padding = 8;
@@ -89,34 +88,45 @@ public abstract class WWindow extends WVerticalList {
 
             if (config.x != -1) {
                 x = config.x;
-
-                if (x + width > getWindowWidth()) {
-                    x = getWindowWidth() - width;
-                }
             }
 
             if (config.y != -1) {
                 y = config.y;
-
-                if (y + height > getWindowHeight()) {
-                    y = getWindowHeight() - height;
-                }
             }
         }
 
-        super.onCalculateWidgetPositions();
-
         if (moved) {
-            move(movedX - x, movedY - y);
+            x = movedX;
+            y = movedY;
         }
+
+        // Keep the header reachable after dragging, resizing, or loading an old layout.
+        x = clampX(x);
+        y = clampY(y);
+        if (moved) {
+            movedX = x;
+            movedY = y;
+        }
+
+        super.onCalculateWidgetPositions();
+    }
+
+    private double clampX(double value) {
+        return Math.clamp(value, 0, Math.max(0, getWindowWidth() - width));
+    }
+
+    private double clampY(double value) {
+        return Math.clamp(value, 0, Math.max(0, getWindowHeight() - header.height));
     }
 
     @Override
     public boolean render(GuiRenderer renderer, double mouseX, double mouseY, double delta) {
         if (!visible) return true;
 
+        animProgress = WindowAnimation.advance(animProgress, expanded, delta);
+        double visibleProgress = WindowAnimation.eased(animProgress);
         boolean scissor = (animProgress != 0 && animProgress != 1) || (expanded && animProgress != 1);
-        if (scissor) renderer.scissorStart(x, y, width, (height - header.height) * animProgress + header.height);
+        if (scissor) renderer.scissorStart(x, y, width, (height - header.height) * visibleProgress + header.height);
         boolean toReturn = super.render(renderer, mouseX, mouseY, delta);
         if (scissor) renderer.scissorEnd();
 
@@ -191,9 +201,9 @@ public abstract class WWindow extends WVerticalList {
         }
 
         @Override
-        public boolean onMouseClicked(Click click, boolean doubled) {
+        public boolean onMouseClicked(MouseButtonEvent click, boolean doubled) {
             if (mouseOver && !doubled) {
-                if (click.button() == GLFW_MOUSE_BUTTON_RIGHT) setExpanded(!expanded);
+                if (click.button() == MOUSE_BUTTON_RIGHT) setExpanded(!expanded);
                 else {
                     dragging = true;
                     dragged = false;
@@ -206,7 +216,7 @@ public abstract class WWindow extends WVerticalList {
         }
 
         @Override
-        public boolean onMouseReleased(Click click) {
+        public boolean onMouseReleased(MouseButtonEvent click) {
             if (dragging) {
                 dragging = false;
 
@@ -219,7 +229,9 @@ public abstract class WWindow extends WVerticalList {
         @Override
         public void onMouseMoved(double mouseX, double mouseY, double lastMouseX, double lastMouseY) {
             if (dragging) {
-                WWindow.this.move(mouseX - lastMouseX, mouseY - lastMouseY);
+                double newX = clampX(x + mouseX - lastMouseX);
+                double newY = clampY(y + mouseY - lastMouseY);
+                WWindow.this.move(newX - x, newY - y);
 
                 moved = true;
                 movedX = x;
@@ -238,10 +250,7 @@ public abstract class WWindow extends WVerticalList {
 
         @Override
         public boolean render(GuiRenderer renderer, double mouseX, double mouseY, double delta) {
-            animProgress += (expanded ? 1 : -1) * delta * 14;
-            animProgress = MathHelper.clamp(animProgress, 0, 1);
-
-            triangle.rotation = (1 - animProgress) * -90;
+            triangle.rotation = (1 - WindowAnimation.eased(animProgress)) * -90;
 
             return super.render(renderer, mouseX, mouseY, delta);
         }

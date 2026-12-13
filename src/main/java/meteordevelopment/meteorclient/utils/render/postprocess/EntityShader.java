@@ -1,33 +1,49 @@
 package meteordevelopment.meteorclient.utils.render.postprocess;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
-import meteordevelopment.meteorclient.mixininterface.IWorldRenderer;
-import meteordevelopment.meteorclient.utils.render.CustomOutlineVertexConsumerProvider;
-import net.minecraft.entity.Entity;
+import meteordevelopment.meteorclient.mixininterface.ILevelRenderer;
+import net.minecraft.world.entity.Entity;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public abstract class EntityShader extends PostProcessShader {
-    public final CustomOutlineVertexConsumerProvider vertexConsumerProvider;
+    private boolean hasContent;
+
+    public boolean isEnabled() {
+        return shouldDraw();
+    }
+
+    public void markContent() {
+        hasContent = true;
+    }
+
+    @Override
+    public void clearTexture() {
+        hasContent = false;
+        super.clearTexture();
+    }
+
+    @Override
+    public void render() {
+        if (hasContent) super.render();
+    }
 
     protected EntityShader(RenderPipeline pipeline) {
         super(pipeline);
-        this.vertexConsumerProvider = new CustomOutlineVertexConsumerProvider();
     }
 
     public abstract boolean shouldDraw(Entity entity);
 
     @Override
     protected void preDraw() {
-        ((IWorldRenderer) mc.worldRenderer).meteor$pushEntityOutlineFramebuffer(framebuffer);
+        ((ILevelRenderer) mc.levelRenderer).meteor$pushEntityOutlineFramebuffer(framebuffer);
     }
 
     @Override
     protected void postDraw() {
-        ((IWorldRenderer) mc.worldRenderer).meteor$popEntityOutlineFramebuffer();
+        ((ILevelRenderer) mc.levelRenderer).meteor$popEntityOutlineFramebuffer();
     }
 
     public void submitVertices() {
-        submitVertices(vertexConsumerProvider::draw);
     }
 }

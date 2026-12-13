@@ -10,7 +10,7 @@ import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.WidgetScreen;
 import meteordevelopment.meteorclient.gui.screens.ModuleWorkspaceScreen;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
-import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screens.Screen;
 import meteordevelopment.meteorclient.gui.renderer.packer.GuiTexture;
 import meteordevelopment.meteorclient.gui.themes.meteor.widgets.*;
 import meteordevelopment.meteorclient.gui.themes.meteor.widgets.input.WMeteorDropdown;
@@ -33,7 +33,7 @@ import meteordevelopment.meteorclient.systems.accounts.Account;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
-import net.minecraft.client.util.MacWindowUtil;
+import org.apache.commons.lang3.SystemUtils;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
@@ -61,11 +61,11 @@ public class MeteorGuiTheme extends GuiTheme {
         .name("scale")
         .description("Scale of the GUI.")
         .defaultValue(1)
-        .min(0.75)
-        .sliderRange(0.75, 4)
+        .min(0.1)
+        .sliderRange(0.1, 4)
         .onSliderRelease()
-        .onChanged(aDouble -> {
-            if (mc.currentScreen instanceof WidgetScreen) ((WidgetScreen) mc.currentScreen).invalidate();
+        .onChanged(_ -> {
+            if (mc.gui.screen() instanceof WidgetScreen widgetScreen) widgetScreen.invalidate();
         })
         .build()
     );
@@ -84,20 +84,24 @@ public class MeteorGuiTheme extends GuiTheme {
         .build()
     );
 
+    public final Setting<Boolean> modulesHelpText = sgGeneral.add(new BoolSetting.Builder()
+        .name("modules-help-text")
+        .description("Toggle help text in the modules screen.")
+        .defaultValue(true)
+        .build()
+    );
+
     public final Setting<Boolean> hideHUD = sgGeneral.add(new BoolSetting.Builder()
         .name("hide-HUD")
         .description("Hide HUD when in GUI.")
         .defaultValue(false)
-        .onChanged(v -> {
-            if (mc.currentScreen instanceof WidgetScreen) mc.options.hudHidden = v;
-        })
         .build()
     );
 
     // Colors
 
-    public final Setting<SettingColor> accentColor = color("accent", "Main color of the GUI.", new SettingColor(185, 48, 55));
-    public final Setting<SettingColor> checkboxColor = color("checkbox", "Color of checkbox.", new SettingColor(185, 48, 55));
+    public final Setting<SettingColor> accentColor = color("accent", "Main color of the GUI.", new SettingColor(0, 142, 211));
+    public final Setting<SettingColor> checkboxColor = color("checkbox", "Color of checkbox.", new SettingColor(0, 142, 211));
     public final Setting<SettingColor> plusColor = color("plus", "Color of plus button.", new SettingColor(50, 255, 50));
     public final Setting<SettingColor> minusColor = color("minus", "Color of minus button.", new SettingColor(255, 50, 50));
     public final Setting<SettingColor> favoriteColor = color("favorite", "Color of checked favorite button.", new SettingColor(240, 198, 94));
@@ -109,28 +113,28 @@ public class MeteorGuiTheme extends GuiTheme {
     public final Setting<SettingColor> textHighlightColor = color(sgTextColors, "text-highlight", "Color of text highlighting.", new SettingColor(45, 125, 245, 100));
     public final Setting<SettingColor> titleTextColor = color(sgTextColors, "title-text", "Color of title text.", new SettingColor(255, 255, 255));
     public final Setting<SettingColor> loggedInColor = color(sgTextColors, "logged-in-text", "Color of logged in account name.", new SettingColor(45, 225, 45));
-    public final Setting<SettingColor> placeholderColor = color(sgTextColors, "placeholder", "Color of placeholder text.", new SettingColor(255, 255, 255, 20));
+    public final Setting<SettingColor> placeholderColor = color(sgTextColors, "placeholder", "Color of placeholder text.", new SettingColor(210, 214, 220, 180));
 
     // Background
 
     public final ThreeStateColorSetting backgroundColor = new ThreeStateColorSetting(
             sgBackgroundColors,
             "background",
-            new SettingColor(17, 28, 23, 235),
-            new SettingColor(30, 44, 35, 235),
-            new SettingColor(43, 57, 46, 235)
+            new SettingColor(24, 27, 31, 240),
+            new SettingColor(42, 46, 51, 240),
+            new SettingColor(57, 62, 68, 240)
     );
 
-    public final Setting<SettingColor> moduleBackground = color(sgBackgroundColors, "module-background", "Color of module background when active.", new SettingColor(48, 58, 49));
+    public final Setting<SettingColor> moduleBackground = color(sgBackgroundColors, "module-background", "Color of inactive module rows.", new SettingColor(54, 57, 61, 235));
 
     // Outline
 
     public final ThreeStateColorSetting outlineColor = new ThreeStateColorSetting(
-            sgOutline,
-            "outline",
-            new SettingColor(0, 0, 0),
-            new SettingColor(10, 10, 10),
-            new SettingColor(20, 20, 20)
+        sgOutline,
+        "outline",
+        new SettingColor(0, 0, 0),
+        new SettingColor(10, 10, 10),
+        new SettingColor(20, 20, 20)
     );
 
     // Separator
@@ -144,23 +148,23 @@ public class MeteorGuiTheme extends GuiTheme {
     public final ThreeStateColorSetting scrollbarColor = new ThreeStateColorSetting(
             sgScrollbar,
             "Scrollbar",
-            new SettingColor(30, 44, 35, 235),
-            new SettingColor(43, 57, 46, 235),
-            new SettingColor(50, 50, 50, 200)
+            new SettingColor(0, 142, 211, 220),
+            new SettingColor(32, 171, 231, 235),
+            new SettingColor(65, 188, 240, 255)
     );
 
     // Slider
 
     public final ThreeStateColorSetting sliderHandle = new ThreeStateColorSetting(
-            sgSlider,
-            "slider-handle",
-            new SettingColor(130, 0, 255),
-            new SettingColor(140, 30, 255),
-            new SettingColor(150, 60, 255)
+        sgSlider,
+        "slider-handle",
+        new SettingColor(0, 142, 211),
+        new SettingColor(32, 171, 231),
+        new SettingColor(65, 188, 240)
     );
 
-    public final Setting<SettingColor> sliderLeft = color(sgSlider, "slider-left", "Color of slider left part.", new SettingColor(100,35,170));
-    public final Setting<SettingColor> sliderRight = color(sgSlider, "slider-right", "Color of slider right part.", new SettingColor(48, 58, 49));
+    public final Setting<SettingColor> sliderLeft = color(sgSlider, "slider-left", "Color of slider left part.", new SettingColor(0, 113, 173));
+    public final Setting<SettingColor> sliderRight = color(sgSlider, "slider-right", "Color of slider right part.", new SettingColor(54, 57, 61));
 
     // Starscript
 
@@ -181,13 +185,27 @@ public class MeteorGuiTheme extends GuiTheme {
         settingsFactory = new DefaultSettingsWidgetFactory(this);
     }
 
+    /** Restore the reference-inspired palette without changing layout or unrelated settings. */
+    public void applyClassicPalette() {
+        accentColor.reset();
+        checkboxColor.reset();
+        backgroundColor.reset();
+        moduleBackground.reset();
+        placeholderColor.reset();
+        scrollbarColor.reset();
+        sliderHandle.reset();
+        sliderLeft.reset();
+        sliderRight.reset();
+    }
+
     private Setting<SettingColor> color(SettingGroup group, String name, String description, SettingColor color) {
         return group.add(new ColorSetting.Builder()
-                .name(name + "-color")
-                .description(description)
-                .defaultValue(color)
-                .build());
+            .name(name + "-color")
+            .description(description)
+            .defaultValue(color)
+            .build());
     }
+
     private Setting<SettingColor> color(String name, String description, SettingColor color) {
         return color(sgColors, name, description, color);
     }
@@ -391,8 +409,8 @@ public class MeteorGuiTheme extends GuiTheme {
     public double scale(double value) {
         double scaled = value * scale.get();
 
-        if (MacWindowUtil.IS_MAC) {
-            scaled /= (double) mc.getWindow().getWidth() / mc.getWindow().getFramebufferWidth();
+        if (SystemUtils.IS_OS_MAC) {
+            scaled /= (double) mc.getWindow().getWidth() / mc.getWindow().getWidth();
         }
 
         return scaled;
@@ -401,6 +419,11 @@ public class MeteorGuiTheme extends GuiTheme {
     @Override
     public boolean categoryIcons() {
         return categoryIcons.get();
+    }
+
+    @Override
+    public boolean modulesHelpText() {
+        return modulesHelpText.get();
     }
 
     @Override
@@ -419,6 +442,12 @@ public class MeteorGuiTheme extends GuiTheme {
 
         public SettingColor get() {
             return normal.get();
+        }
+
+        public void reset() {
+            normal.reset();
+            hovered.reset();
+            pressed.reset();
         }
 
         public SettingColor get(boolean pressed, boolean hovered, boolean bypassDisableHoverColor) {
