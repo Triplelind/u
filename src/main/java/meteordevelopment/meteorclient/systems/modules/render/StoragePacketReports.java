@@ -51,4 +51,5 @@ final class StoragePacketReports {
 
     void clear() { reports.clear(); }
     Collection<Report> reports() { return reports.values(); }
+    Collection<Report> newestFirst() { return reports.reversed().values(); }
 }

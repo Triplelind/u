@@ -29,6 +29,8 @@ public class StoragePacketReportsTest {
         assert reports.reports().iterator().next().pos().equals(new BlockPos(1, 2, 3));
         reports.add(new BlockPos(2, 2, 3), BlockEntityTypes.CHEST, "other", 10);
         reports.add(new BlockPos(1, 2, 3), BlockEntityTypes.CHEST, "latest", 20);
+        assert reports.newestFirst().iterator().next().label().equals("latest");
+        assert reports.reports().iterator().next().label().equals("other");
         reports.expire(30, 15);
         assert reports.reports().size() == 1;
         assert reports.reports().iterator().next().label().equals("latest");

@@ -17,6 +17,8 @@ import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.utils.misc.NbtUtils;
 import net.minecraft.client.gui.screens.Screen;
 
+import java.util.Arrays;
+
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class GuiTab extends Tab {
@@ -46,9 +48,10 @@ public class GuiTab extends Tab {
             WHorizontalList opts = add(theme.horizontalList()).expandX().widget();
 
             opts.add(theme.label("Theme:"));
-            WDropdown<String> themeW = opts.add(theme.dropdown(GuiThemes.getNames(), GuiThemes.get().name)).widget();
+            ThemeOption[] themes = Arrays.stream(GuiThemes.getNames()).map(ThemeOption::new).toArray(ThemeOption[]::new);
+            WDropdown<ThemeOption> themeW = opts.add(theme.dropdown(themes, new ThemeOption(GuiThemes.get().name))).widget();
             themeW.action = () -> {
-                GuiThemes.select(themeW.get());
+                GuiThemes.select(themeW.get().name());
 
                 mc.gui.setScreen(null);
                 tab.openScreen(GuiThemes.get());
@@ -83,6 +86,13 @@ public class GuiTab extends Tab {
         @Override
         public boolean fromClipboard() {
             return NbtUtils.fromClipboard(theme);
+        }
+    }
+
+    private record ThemeOption(String name) {
+        @Override
+        public String toString() {
+            return name.equals("Meteor") ? "Project U" : name;
         }
     }
 }

@@ -89,7 +89,7 @@ public class Blur extends Module {
 
     private final Setting<Boolean> meteor = sgScreens.add(new BoolSetting.Builder()
         .name("meteor")
-        .description("Applies blur to Meteor screens.")
+        .description("Applies blur to U screens.")
         .defaultValue(true)
         .build());
 
@@ -269,7 +269,7 @@ public class Blur extends Module {
         .putFloat()
         .get();
 
-    private static final FixedUniformStorage<BlurUniformData> UNIFORM_STORAGE = new FixedUniformStorage<>("Meteor - Blur UBO", UNIFORM_SIZE, 6);
+    private static final FixedUniformStorage<BlurUniformData> UNIFORM_STORAGE = new FixedUniformStorage<>("Project U - Blur UBO", UNIFORM_SIZE, 6);
 
     private record BlurUniformData(float halfTexelSizeX, float halfTexelSizeY,
                                    float offset) implements DynamicGpuDataStorage.DynamicGpuData {

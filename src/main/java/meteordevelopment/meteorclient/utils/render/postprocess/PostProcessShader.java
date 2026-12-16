@@ -9,6 +9,8 @@ import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.renderer.MeshRenderer;
@@ -56,18 +58,27 @@ public abstract class PostProcessShader {
         postDraw();
     }
 
+    protected RenderPipeline renderPipeline() {
+        return pipeline;
+    }
+
+    protected void preparePass(GpuBufferSlice postData, GpuSampler sampler) {
+    }
+
     public void render() {
         if (!shouldDraw()) return;
 
+        var postData = UNIFORM_STORAGE.writeData(new UniformData(
+            (float) mc.getWindow().getWidth(), (float) mc.getWindow().getHeight(), (float) Blaze3D.getTime()));
+        var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+        preparePass(postData, sampler);
+
         var renderer = MeshRenderer.begin()
             .attachments(mc.gameRenderer.mainRenderTarget())
-            .pipeline(pipeline)
+            .pipeline(renderPipeline())
             .fullscreen()
-            .uniform("PostData", UNIFORM_STORAGE.writeData(new UniformData(
-                (float) mc.getWindow().getWidth(), (float) mc.getWindow().getHeight(),
-                (float) Blaze3D.getTime()
-            )))
-            .sampler("u_Texture", framebuffer.getColorTextureView(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+            .uniform("PostData", postData)
+            .sampler("u_Texture", framebuffer.getColorTextureView(), sampler);
 
         setupPass(renderer);
 
@@ -87,7 +98,7 @@ public abstract class PostProcessShader {
         .get();
 
     // todo what should usage be? not just here but everywhere else also
-    private static final DynamicGpuDataStorage<UniformData> UNIFORM_STORAGE = new DynamicGpuDataStorageMapped<>("Meteor - Post UBO", UNIFORM_SIZE, GpuBuffer.USAGE_UNIFORM, 16);
+    private static final DynamicGpuDataStorage<UniformData> UNIFORM_STORAGE = new DynamicGpuDataStorageMapped<>("Project U - Post UBO", UNIFORM_SIZE, GpuBuffer.USAGE_UNIFORM, 16);
 
     public static void flipFrame() {
         UNIFORM_STORAGE.endFrame();

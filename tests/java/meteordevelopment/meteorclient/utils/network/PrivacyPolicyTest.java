@@ -14,6 +14,8 @@ import java.net.UnknownHostException;
 
 public final class PrivacyPolicyTest {
     public static void main(String[] args) throws Exception {
+        System.setProperty("user.home", "/home/privacy-fixture");
+        System.setProperty("user.name", "pii-fiction");
         String input = "path=/home/privacy-fixture/demo user=pii-fiction email=example@example.test"
             + " 192.168.1.5:25565 [fe80::1%eth0] ::ffff:10.1.2.3 127.0.0.1. 12:34:56";
         String expected = "path=[home]/demo user=[username] email=[email] [ip]:25565 [[ip]] [ip] [ip]. 12:34:56";

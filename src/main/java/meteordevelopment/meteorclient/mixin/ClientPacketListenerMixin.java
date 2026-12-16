@@ -23,6 +23,7 @@ import meteordevelopment.meteorclient.events.packets.ContainerSlotUpdateEvent;
 import meteordevelopment.meteorclient.events.packets.InventoryEvent;
 import meteordevelopment.meteorclient.events.packets.PlaySoundPacketEvent;
 import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
+import meteordevelopment.meteorclient.events.world.ChunkUnloadingEvent;
 import meteordevelopment.meteorclient.pathing.BaritoneUtils;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.Modules;
@@ -43,6 +44,7 @@ import net.minecraft.network.protocol.game.*;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -56,6 +58,7 @@ import meteordevelopment.meteorclient.events.packets.*;
 import meteordevelopment.meteorclient.systems.modules.misc.PlayerWatch;
 import meteordevelopment.meteorclient.systems.modules.render.ServerSignals;
 import meteordevelopment.meteorclient.systems.modules.render.StorageESP;
+import meteordevelopment.meteorclient.systems.modules.world.StorageActivity;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.entity.EntityEvent;
@@ -91,7 +94,9 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
 
     @Inject(method = "handleSoundEvent", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
     private void meteor$observeSound(ClientboundSoundPacket packet, CallbackInfo ci) {
-        if (level == null || level != minecraft.level || !Modules.get().isActive(ServerSignals.class)) return;
+        if (level == null || level != minecraft.level) return;
+        Modules modules = Modules.get();
+        if (!modules.isActive(ServerSignals.class) && !modules.isActive(StorageActivity.class)) return;
         MeteorClient.EVENT_BUS.post(new ServerSignalEvent(ServerSignalEvent.Type.Sound, packet.getX(), packet.getY(), packet.getZ(), packet.getSound().value()));
     }
 
@@ -258,6 +263,16 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
     @Inject(method = "handleSoundEvent", at = @At("HEAD"))
     private void onHandleSoundEvent(ClientboundSoundPacket packet, CallbackInfo ci) {
         MeteorClient.EVENT_BUS.post(PlaySoundPacketEvent.get(packet));
+    }
+
+    @Inject(method = "handleForgetLevelChunk", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$observeChunkUnloading(ClientboundForgetLevelChunkPacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        StorageESP storage = Modules.get().get(StorageESP.class);
+        if (storage == null || !storage.wantsStorageSightings()) return;
+        var pos = packet.pos();
+        LevelChunk chunk = level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false);
+        if (chunk != null) MeteorClient.EVENT_BUS.post(new ChunkUnloadingEvent(chunk));
     }
 
     @Inject(method = "handleLevelChunkWithLight", at = @At("TAIL"))

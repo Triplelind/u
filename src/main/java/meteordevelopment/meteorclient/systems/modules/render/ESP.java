@@ -26,6 +26,7 @@ import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.render.NametagUtils;
 import meteordevelopment.meteorclient.utils.render.WireframeEntityRenderer;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
@@ -41,9 +42,11 @@ import net.minecraft.world.phys.EntityHitResult;
 import org.joml.Vector2d;
 import org.joml.Vector3d;
 import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
 
 import java.util.Set;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +73,37 @@ public class ESP extends Module {
         .build()
     );
 
+    private final Setting<OutlineStyle> outlineStyle = sgGeneral.add(new EnumSetting.Builder<OutlineStyle>()
+        .name("2d-outline-style")
+        .description("Choose full outlines or less obtrusive corners for 2D ESP.")
+        .defaultValue(OutlineStyle.Full).visible(() -> mode.get() == Mode._2D).build());
+
+    private final Setting<Boolean> outlineContrast = sgGeneral.add(new BoolSetting.Builder()
+        .name("2d-outline-contrast")
+        .description("Adds a subtle dark border to 2D outlines and offscreen arrows.")
+        .defaultValue(true).visible(() -> mode.get() == Mode._2D).build());
+
+    private final Setting<Boolean> pulse2d = sgGeneral.add(new BoolSetting.Builder()
+        .name("2d-pulse")
+        .description("Gently pulses the opacity of 2D highlights and arrows.")
+        .defaultValue(false).visible(() -> mode.get() == Mode._2D).build());
+
+    private final Setting<Double> pulseSpeed = sgGeneral.add(new DoubleSetting.Builder()
+        .name("2d-pulse-speed")
+        .description("Pulse cycles per second.")
+        .defaultValue(0.6).range(0.25, 3).sliderRange(0.25, 3)
+        .visible(() -> mode.get() == Mode._2D && pulse2d.get()).build());
+
+    private final Setting<Boolean> entityLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("2d-entity-labels")
+        .description("Shows a compact name, distance, and observed health on 2D boxes and offscreen arrows. Crowded labels may be hidden.")
+        .defaultValue(false).visible(() -> mode.get() == Mode._2D).build());
+
+    private final Setting<Boolean> avoidHudLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("2d-labels-avoid-hud")
+        .description("Keeps entity labels out of visible chat and game notifications.")
+        .defaultValue(true).visible(() -> mode.get() == Mode._2D && entityLabels.get()).build());
+
     private final Setting<Boolean> relationshipLines = sgGeneral.add(new BoolSetting.Builder()
         .name("relationship-lines")
         .description("Connects tracked riders to their vehicles and leashed entities to their holders when either endpoint matches ESP.")
@@ -95,6 +129,11 @@ public class ESP extends Module {
         .description("Shows hollow arrows and labels for remembered positions outside the view in every ESP mode.")
         .defaultValue(true).visible(lastSeen::get).build()
     );
+
+    private final Setting<Boolean> avoidHotbar = sgGeneral.add(new BoolSetting.Builder()
+        .name("avoid-hotbar")
+        .description("Moves offscreen arrows above the hotbar while keeping their direction.")
+        .defaultValue(true).visible(() -> offscreenIndicators.get() || lastSeenEdges.get()).build());
 
     private final Setting<SettingColor> lastSeenColor = sgColors.add(new ColorSetting.Builder()
         .name("last-seen-color").description("Color for last-known positions, which may be stale.")
@@ -129,6 +168,16 @@ public class ESP extends Module {
         .visible(highlightTarget::get)
         .build()
     );
+
+    public final Setting<Boolean> distanceFieldOutline = sgGeneral.add(new BoolSetting.Builder()
+        .name("distance-field-outline")
+        .description("Use a smooth distance field around entity silhouettes in Shader mode.")
+        .defaultValue(false).visible(() -> mode.get() == Mode.Shader).build());
+
+    public final Setting<Boolean> cacheWideOutlines = sgGeneral.add(new BoolSetting.Builder()
+        .name("cache-wide-outlines")
+        .description("Share a row cache across nearby pixels for distance field outlines five pixels or wider.")
+        .defaultValue(true).visible(() -> mode.get() == Mode.Shader && distanceFieldOutline.get()).build());
 
     public final Setting<Integer> outlineWidth = sgGeneral.add(new IntSetting.Builder()
         .name("outline-width")
@@ -322,8 +371,14 @@ public class ESP extends Module {
     );
 
     private final Color relationshipColor = new Color();
+    private final Color pulseColor = new Color();
     private final Color lineColor = new Color();
     private final Color sideColor = new Color();
+    private final ESPOverlay overlay = new ESPOverlay();
+    private final List<EntityLabel> entityLabelCandidates = new ArrayList<>();
+    private final WorldMarkerLabelLayout entityLabelLayout = new WorldMarkerLabelLayout();
+    private final WorldMarkerLabel.CondensedBatch entityLabelBatch = new WorldMarkerLabel.CondensedBatch();
+    private final Vector3d entityLabelPos = new Vector3d();
     private final Color baseColor = new Color();
 
     private final Vector3d pos1 = new Vector3d();
@@ -339,6 +394,7 @@ public class ESP extends Module {
     private final List<LastSeenEdge> lastSeenEdgeHints = new ArrayList<>();
     private ClientLevel lastSeenLevel;
 
+    private record EntityLabel(Entity entity, double distanceSquared, double x, double y, double z, Color color, boolean screenSpace) {}
     private record LastSeen(EntityType<?> type, String name, AABB box, long seenAt) {}
     private record LastSeenEdge(LastSeen entry, double x, double y, double dx, double dy) {}
 
@@ -357,6 +413,8 @@ public class ESP extends Module {
     public void onDeactivate() {
         lastSeenEntities.clear();
         lastSeenEdgeHints.clear();
+        overlay.clear();
+        entityLabelCandidates.clear();
         lastSeenLevel = null;
     }
 
@@ -364,6 +422,8 @@ public class ESP extends Module {
     private void onGameLeft(GameLeftEvent event) {
         lastSeenEntities.clear();
         lastSeenEdgeHints.clear();
+        overlay.clear();
+        entityLabelCandidates.clear();
         lastSeenLevel = null;
     }
 
@@ -471,13 +531,15 @@ public class ESP extends Module {
     @EventHandler
     private void onLastSeenEdges(Render2DEvent event) {
         lastSeenEdgeHints.clear();
-        if (!lastSeen.get() || !lastSeenEdges.get() || lastSeenLevel != mc.level || lastSeenColor.get().a == 0) return;
+        if (!lastSeen.get() || !lastSeenEdges.get() || lastSeenLevel != mc.level || lastSeenColor.get().a == 0 || lastSeenEntities.isEmpty()) return;
 
+        HotbarBounds hotbar = hotbarBounds();
         for (LastSeen entry : lastSeenEntities.values()) {
             if (!entities.get().contains(entry.type())) continue;
             AABB box = entry.box();
             boolean projected = NametagUtils.to2DBox(box, 0, 0, 0, pos1, pos2);
             if (NametagUtils.to2DEdge(projected, pos1, pos2, box, 0, 0, 0, 12, edgeAnchor, edgeDirection)) {
+                if (hotbar != null) hotbar.move(edgeAnchor, edgeDirection);
                 lastSeenEdgeHints.add(new LastSeenEdge(entry, edgeAnchor.x, edgeAnchor.y, edgeDirection.x, edgeDirection.y));
             }
         }
@@ -562,57 +624,82 @@ public class ESP extends Module {
     private void onRender2D(Render2DEvent event) {
         if (mode.get() != Mode._2D) return;
 
-        Renderer2D.COLOR.begin();
-        count = 0;
+        overlay.reset();
+        entityLabelCandidates.clear();
+        boolean drawLabels = entityLabels.get();
+        var cameraPos = mc.gameRenderer.mainCamera().position();
+        double scale = mc.getWindow().calculateScale(1, false);
+        double screenWidth = mc.getWindow().getWidth() / scale, screenHeight = mc.getWindow().getHeight() / scale;
+        boolean drawEdges = offscreenIndicators.get();
+        boolean pulse = pulse2d.get();
+        double pulseFactor = pulse ? ESPPulse.factor(System.nanoTime(), pulseSpeed.get()) : 1;
+        HotbarBounds hotbar = drawEdges ? hotbarBounds() : null;
 
         for (Entity entity : mc.level.entitiesForRendering()) {
             if (shouldSkip(entity)) continue;
 
             Color color = getColor(entity);
             if (color == null) continue;
+            if (pulse) {
+                pulseColor.set(color).a(ESPPulse.alpha(color.a, pulseFactor));
+                color = pulseColor;
+            }
 
             AABB box = entity.getBoundingBox();
-
             double x = Mth.lerp(event.tickDelta, entity.xOld, entity.getX()) - entity.getX();
             double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) - entity.getY();
             double z = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ()) - entity.getZ();
 
             boolean projected = NametagUtils.to2DBox(box, x, y, z, pos1, pos2);
-            if (offscreenIndicators.get() && NametagUtils.to2DEdge(projected, pos1, pos2, box, x, y, z, 12, edgeAnchor, edgeDirection)) {
-                drawEdgeArrow(color);
-                count++;
-                continue;
+            if (drawEdges && NametagUtils.to2DEdge(projected, pos1, pos2, box, x, y, z, 12, edgeAnchor, edgeDirection)) {
+                if (hotbar != null) hotbar.move(edgeAnchor, edgeDirection);
+                overlay.addArrow(edgeAnchor.x, edgeAnchor.y, edgeDirection.x, edgeDirection.y, color);
+                if (drawLabels && color.a > 0) {
+                    entityLabelCandidates.add(new EntityLabel(entity, entity.distanceToSqr(cameraPos),
+                        (edgeAnchor.x - edgeDirection.x * 16) * scale, (edgeAnchor.y - edgeDirection.y * 16) * scale,
+                        0, new Color(color), true));
+                }
+            } else if (projected) {
+                overlay.addBox(pos1.x, pos1.y, pos2.x, pos2.y, color);
+                if (drawLabels && color.a > 0 && pos2.x >= 0 && pos1.x <= screenWidth && pos2.y >= 0 && pos1.y <= screenHeight) {
+                    entityLabelCandidates.add(new EntityLabel(entity, entity.distanceToSqr(cameraPos),
+                        (box.minX + box.maxX) / 2 + x, box.maxY + y + 0.2, (box.minZ + box.maxZ) / 2 + z, new Color(color), false));
+                }
             }
-            if (!projected) continue;
-
-            // Setup color
-            lineColor.set(color);
-            sideColor.set(color).a((int) (sideColor.a * fillOpacity.get()));
-
-            // Render
-            if (shapeMode.get() != ShapeMode.Lines && sideColor.a > 0) {
-                Renderer2D.COLOR.quad(pos1.x, pos1.y, pos2.x - pos1.x, pos2.y - pos1.y, sideColor);
-            }
-
-            if (shapeMode.get() != ShapeMode.Sides) {
-                Renderer2D.COLOR.line(pos1.x, pos1.y, pos1.x, pos2.y, lineColor);
-                Renderer2D.COLOR.line(pos2.x, pos1.y, pos2.x, pos2.y, lineColor);
-                Renderer2D.COLOR.line(pos1.x, pos1.y, pos2.x, pos1.y, lineColor);
-                Renderer2D.COLOR.line(pos1.x, pos2.y, pos2.x, pos2.y, lineColor);
-            }
-
-            count++;
         }
 
-        Renderer2D.COLOR.render();
+        count = overlay.size();
+        overlay.render(Renderer2D.COLOR, shapeMode.get(), fillOpacity.get(),
+            outlineStyle.get() == OutlineStyle.Corners, outlineContrast.get());
+
+        if (drawLabels && !entityLabelCandidates.isEmpty()) {
+            // Reserve label space for the closest entities first; every box and arrow remains visible.
+            entityLabelCandidates.sort(Comparator.comparingDouble(EntityLabel::distanceSquared).thenComparingInt(label -> label.entity().getId()));
+            entityLabelLayout.clear();
+            if (avoidHudLabels.get()) WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
+            entityLabelBatch.begin(event.graphics);
+            for (EntityLabel label : entityLabelCandidates) {
+                Entity entity = label.entity();
+                Float health = entity instanceof LivingEntity living ? living.getHealth() : null;
+                String text = ESPLabelText.format(entity.getName().getString(), label.distanceSquared(), health);
+                entityLabelPos.set(label.x(), label.y(), label.z());
+                entityLabelBatch.add(entityLabelPos, text, label.color(), entityLabelLayout, label.screenSpace());
+            }
+            entityLabelBatch.end(event.graphics);
+        }
     }
 
-    private void drawEdgeArrow(Color color) {
-        double x = edgeAnchor.x, y = edgeAnchor.y;
-        double dx = edgeDirection.x, dy = edgeDirection.y;
-        Renderer2D.COLOR.triangle(x + dx * 7, y + dy * 7,
-            x - dx * 5 + dy * 5, y - dy * 5 - dx * 5,
-            x - dx * 5 - dy * 5, y - dy * 5 + dx * 5, color);
+    private HotbarBounds hotbarBounds() {
+        if (!avoidHotbar.get()) return null;
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        return new HotbarBounds(window.getWidth() / scale, window.getHeight() / scale, window.getGuiScale() / scale);
+    }
+
+    private record HotbarBounds(double width, double height, double guiScale) {
+        void move(Vector2d anchor, Vector2d direction) {
+            ESPOutlineGeometry.avoidHotbar(anchor, direction, width, height, guiScale);
+        }
     }
 
     public boolean forceRender() {
@@ -714,6 +801,8 @@ public class ESP extends Module {
             return this == EntityType ? "Entity Type" : super.toString();
         }
     }
+
+    public enum OutlineStyle { Full, Corners }
 
     public enum Mode {
         Box,

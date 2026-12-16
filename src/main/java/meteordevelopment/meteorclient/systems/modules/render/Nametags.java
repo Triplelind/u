@@ -73,6 +73,11 @@ public class Nametags extends Module {
         .build()
     );
 
+    private final Setting<Integer> maxNameLength = sgGeneral.add(new IntSetting.Builder()
+        .name("max-name-length")
+        .description("Maximum displayed name length; 0 shows complete names.")
+        .defaultValue(32).range(0, 256).sliderRange(0, 64).build());
+
     private final Setting<Boolean> ignoreSelf = sgGeneral.add(new BoolSetting.Builder()
         .name("ignore-self")
         .description("Ignore yourself when in third person or freecam.")
@@ -402,8 +407,9 @@ public class Nametags extends Module {
                 case 2 -> "^ ";
                 default -> "v ";
             };
-            label += count == 1 ? edgePlayers[slot].getName().getString() : count + " players";
+            label += count == 1 ? NametagText.shorten(edgePlayers[slot].getName().getString(), maxNameLength.get()) : count + " players";
 
+            text.beginBig(event.graphics);
             double labelWidth = text.getWidth(label, shadow);
             double labelHeight = text.getHeight(shadow);
             double x = switch (edge) {
@@ -421,7 +427,6 @@ public class Nametags extends Module {
             NametagUtils.scale = 1;
             NametagUtils.begin(pos, event.graphics);
             drawBg(0, 0, labelWidth, labelHeight);
-            text.beginBig(event.graphics);
             text.render(label, 0, 0, nameColor.get(), shadow);
             text.end();
             NametagUtils.end(event.graphics);
@@ -476,6 +481,7 @@ public class Nametags extends Module {
         Color nameColor = PlayerUtils.getPlayerColor(player, this.nameColor.get());
         if (player == mc.player) name = Modules.get().get(NameProtect.class).getName(player.getName().getString());
         else name = (displayPrefix.get() ? player.getDisplayName() : player.getName()).getString();
+        name = NametagText.shorten(name, maxNameLength.get());
 
         String healthText = null;
         Color healthColor = GREEN;
@@ -495,6 +501,7 @@ public class Nametags extends Module {
             distText = " " + dist + "m";
         }
 
+        text.beginBig(event.graphics);
         double width = text.getWidth(name, shadow);
         if (gmText != null) width += text.getWidth(gmText, shadow);
         if (healthText != null) width += text.getWidth(healthText, shadow);
@@ -507,7 +514,6 @@ public class Nametags extends Module {
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
         // Render texts
-        text.beginBig(event.graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -543,14 +549,16 @@ public class Nametags extends Module {
                 if (showEnchants) {
                     ItemEnchantments enchantments = EnchantmentHelper.getEnchantmentsForCrafting(itemStack);
 
+                    text.begin(event.graphics, 0.5 * enchantTextScale.get(), true, true);
                     int size = 0;
                     for (Holder<Enchantment> enchantment : enchantments.keySet()) {
                         if (enchantment.unwrapKey().isPresent() && !shownEnchantments.get().contains(enchantment.unwrapKey().get()))
                             continue;
                         String enchantName = Utils.getEnchantSimpleName(enchantment, enchantLength.get()) + " " + enchantments.getLevel(enchantment);
-                        itemWidths[i] = Math.max(itemWidths[i], (text.getWidth(enchantName, shadow) / 2));
+                        itemWidths[i] = Math.max(itemWidths[i], text.getWidth(enchantName, shadow));
                         size++;
                     }
+                    text.end();
 
                     enchantCounts[i] = size;
                 }
@@ -643,9 +651,10 @@ public class Nametags extends Module {
         TextRenderer text = TextRenderer.get();
         NametagUtils.begin(pos, graphics);
 
-        String name = Names.get(stack);
+        String name = NametagText.shorten(Names.get(stack), maxNameLength.get());
         String count = " x" + stack.getCount();
 
+        text.beginBig(graphics);
         double nameWidth = text.getWidth(name, shadow);
         double countWidth = text.getWidth(count, shadow);
         double heightDown = text.getHeight(shadow);
@@ -656,7 +665,6 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -672,7 +680,7 @@ public class Nametags extends Module {
         NametagUtils.begin(pos, graphics);
 
         //Name
-        String nameText = entity.getType().getDescription().getString();
+        String nameText = NametagText.shorten(entity.getType().getDescription().getString(), maxNameLength.get());
         nameText += " ";
 
         //Health
@@ -687,6 +695,7 @@ public class Nametags extends Module {
         else if (healthPercentage <= 0.666) healthColor = AMBER;
         else healthColor = GREEN;
 
+        text.beginBig(graphics);
         double nameWidth = text.getWidth(nameText, shadow);
         double healthWidth = text.getWidth(healthText, shadow);
         double heightDown = text.getHeight(shadow);
@@ -696,7 +705,6 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -712,15 +720,15 @@ public class Nametags extends Module {
         NametagUtils.begin(pos, graphics);
 
         //Name
-        String nameText = entity.getType().getDescription().getString();
+        String nameText = NametagText.shorten(entity.getType().getDescription().getString(), maxNameLength.get());
 
+        text.beginBig(graphics);
         double nameWidth = text.getWidth(nameText, shadow);
         double heightDown = text.getHeight(shadow);
         double widthHalf = nameWidth / 2;
 
         drawBg(-widthHalf, -heightDown, nameWidth, heightDown);
 
-        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 
@@ -734,6 +742,7 @@ public class Nametags extends Module {
         TextRenderer text = TextRenderer.get();
         NametagUtils.begin(pos, graphics);
 
+        text.beginBig(graphics);
         double width = text.getWidth(fuseText, shadow);
         double heightDown = text.getHeight(shadow);
 
@@ -741,7 +750,6 @@ public class Nametags extends Module {
 
         drawBg(-widthHalf, -heightDown, width, heightDown);
 
-        text.beginBig(graphics);
         double hX = -widthHalf;
         double hY = -heightDown;
 

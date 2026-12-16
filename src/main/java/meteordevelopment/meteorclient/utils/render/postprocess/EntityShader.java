@@ -17,9 +17,13 @@ public abstract class EntityShader extends PostProcessShader {
         hasContent = true;
     }
 
+    void beginFrame() {
+        hasContent = false;
+    }
+
     @Override
     public void clearTexture() {
-        hasContent = false;
+        beginFrame();
         super.clearTexture();
     }
 

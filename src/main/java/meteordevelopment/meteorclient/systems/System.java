@@ -25,13 +25,19 @@ import java.util.Locale;
 
 public abstract class System<T> implements ISerializable<T> {
     private final String name;
+    private final boolean keepPreviousSave;
     private File file;
 
     protected boolean isFirstInit;
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
 
     public System(String name) {
+        this(name, false);
+    }
+
+    protected System(String name, boolean keepPreviousSave) {
         this.name = name;
+        this.keepPreviousSave = keepPreviousSave;
 
         if (name != null) {
             this.file = new File(MeteorClient.FOLDER, name + ".nbt");
@@ -42,7 +48,7 @@ public abstract class System<T> implements ISerializable<T> {
     public void init() {
     }
 
-    public void save(File folder) {
+    public synchronized void save(File folder) {
         File file = getFile();
         if (file == null) return;
 
@@ -53,6 +59,11 @@ public abstract class System<T> implements ISerializable<T> {
 
         Path tempFile = null;
         try {
+            if (keepPreviousSave) {
+                SettingsFile.save(file.toPath(), tag);
+                return;
+            }
+
             Files.createDirectories(file.toPath().getParent());
 
             // The temp file has to live next to the target, otherwise the move crosses a filesystem
@@ -82,12 +93,16 @@ public abstract class System<T> implements ISerializable<T> {
         save(null);
     }
 
-    public void load(File folder) {
+    public synchronized void load(File folder) {
         File file = getFile();
         if (file == null) return;
 
         try {
             if (folder != null) file = new File(folder, file.getName());
+            if (keepPreviousSave) {
+                loadRecoverable(file.toPath());
+                return;
+            }
 
             if (file.exists()) {
                 try {
@@ -108,6 +123,19 @@ public abstract class System<T> implements ISerializable<T> {
             }
         } catch (IOException e) {
             MeteorClient.LOG.error("Error loading {}. Possibly corrupted?", this.name, e);
+        }
+    }
+
+    private void loadRecoverable(Path file) throws IOException {
+        try {
+            var loaded = SettingsFile.load(file);
+            if (loaded.tag() == null) return;
+            fromTag(loaded.tag());
+            if (!file.equals(loaded.source())) {
+                MeteorClient.LOG.warn("Recovered {} from the previous save at '{}'. The unreadable original is kept until the next save archives it.", name, loaded.source());
+            }
+        } catch (ReportedException e) {
+            MeteorClient.LOG.error("Error loading {}.", name, e);
         }
     }
 

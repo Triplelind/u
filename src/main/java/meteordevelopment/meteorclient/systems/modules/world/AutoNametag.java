@@ -7,7 +7,9 @@ package meteordevelopment.meteorclient.systems.modules.world;
 
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.mixininterface.IMultiPlayerGameMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -19,12 +21,16 @@ import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.item.Items;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.EntityHitResult;
 
 import java.util.Iterator;
+import java.util.Objects;
 import java.util.Set;
 
 public class AutoNametag extends Module {
@@ -68,9 +74,6 @@ public class AutoNametag extends Module {
 
     private final Object2IntMap<Entity> entityCooldowns = new Object2IntOpenHashMap<>();
 
-    private Entity target;
-    private boolean offHand;
-
     public AutoNametag() {
         super(Categories.World, "auto-nametag", "Automatically uses nametags on entities without a nametag. WILL nametag ALL entities in the specified distance.");
     }
@@ -81,38 +84,30 @@ public class AutoNametag extends Module {
     }
 
     @EventHandler
+    private void onGameLeft(GameLeftEvent event) {
+        entityCooldowns.clear();
+    }
+
+    @EventHandler
     private void onTickPre(TickEvent.Pre event) {
         // Find nametag in hotbar
-        FindItemResult findNametag = InvUtils.findInHotbar(Items.NAME_TAG);
+        FindItemResult findNametag = InvUtils.findInHotbar(AutoNametagLogic::usable);
 
         if (!findNametag.found()) {
-            error("No Nametag in Hotbar");
+            error("No named name tag in hotbar or offhand.");
             toggle();
             return;
         }
 
-        // Target
-        target = TargetUtils.get(entity -> {
-            if (!PlayerUtils.isWithin(entity, range.get())) return false;
-            if (!entities.get().contains(entity.getType())) return false;
+        boolean offHand = findNametag.isOffhand();
+        int slot = findNametag.slot();
+        ItemStack stack = offHand ? mc.player.getOffhandItem() : mc.player.getInventory().getItem(slot);
+        Component name = stack.get(DataComponents.CUSTOM_NAME);
+        Entity target = TargetUtils.get(entity -> validTarget(entity, name), priority.get());
+        if (target == null) return;
 
-            if (entity.hasCustomName() && (!renametag.get() || entity.getCustomName().equals(mc.player.getInventory().getItem(findNametag.slot()).getDisplayName())))
-                return false;
-
-            return entityCooldowns.getInt(entity) <= 0;
-        }, priority.get());
-
-        if (target == null)
-            return;
-
-        // Swapping slots
-        InvUtils.swap(findNametag.slot(), true);
-
-        offHand = findNametag.isOffhand();
-
-        // Interaction
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(target), Rotations.getPitch(target), -100, this::interact);
-        else interact();
+        if (rotate.get()) Rotations.rotate(Rotations.getYaw(target), Rotations.getPitch(target), -100, () -> interact(target, slot, offHand, name));
+        else interact(target, slot, offHand, name);
     }
 
     @EventHandler
@@ -126,12 +121,36 @@ public class AutoNametag extends Module {
         }
     }
 
-    private void interact() {
-        InteractionHand hand = offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-        EntityHitResult location = new EntityHitResult(target, target.getBoundingBox().getCenter());
-        mc.gameMode.interact(mc.player, target, location, hand);
-        InvUtils.swapBack();
+    private boolean validTarget(Entity entity, Component name) {
+        return entity instanceof LivingEntity && entity.isAlive() && entity.level() == mc.level
+            && entity.getType().canSerialize() && PlayerUtils.isWithin(entity, range.get())
+            && entities.get().contains(entity.getType()) && entityCooldowns.getInt(entity) <= 0
+            && AutoNametagLogic.shouldRename(entity.getCustomName(), name, renametag.get());
+    }
 
-        entityCooldowns.put(target, 20);
+    private void interact(Entity target, int slot, boolean offHand, Component name) {
+        if (!isActive() || mc.player == null || mc.level == null || mc.gameMode == null || !validTarget(target, name)) return;
+        ItemStack stack = offHand ? mc.player.getOffhandItem() : mc.player.getInventory().getItem(slot);
+        if (!AutoNametagLogic.usable(stack) || !Objects.equals(stack.get(DataComponents.CUSTOM_NAME), name)) return;
+
+        InteractionHand hand = offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        var player = mc.player;
+        var gameMode = mc.gameMode;
+        int previousSlot = player.getInventory().getSelectedSlot();
+        boolean switched = !offHand && previousSlot != slot;
+        if (switched) {
+            player.getInventory().setSelectedSlot(slot);
+            ((IMultiPlayerGameMode) gameMode).meteor$syncSelected();
+        }
+        try {
+            EntityHitResult location = new EntityHitResult(target, target.getBoundingBox().getCenter());
+            gameMode.interact(player, target, location, hand);
+            entityCooldowns.put(target, 20);
+        } finally {
+            if (switched && mc.player == player && mc.gameMode == gameMode && player.getInventory().getSelectedSlot() == slot) {
+                player.getInventory().setSelectedSlot(previousSlot);
+                ((IMultiPlayerGameMode) gameMode).meteor$syncSelected();
+            }
+        }
     }
 }

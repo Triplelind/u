@@ -12,6 +12,7 @@ import com.mojang.blaze3d.pipeline.ShaderSource;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.*;
 import meteordevelopment.meteorclient.MeteorClient;
 import net.minecraft.client.Minecraft;
@@ -130,6 +131,17 @@ public abstract class MeteorRenderPipelines {
         .build()
     );
 
+    public static final RenderPipeline UI_ROUNDED_PANEL = add(new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+        .withLocation(MeteorClient.identifier("pipeline/ui_rounded_panel"))
+        .withVertexBinding(0, MeteorVertexFormats.POS2_TEXTURE_COLOR).withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+        .withVertexShader(MeteorClient.identifier("shaders/pos_tex_color.vsh"))
+        .withFragmentShader(MeteorClient.identifier("shaders/rounded_panel.fsh"))
+        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+        .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+        .withCull(true)
+        .build()
+    );
+
     public static final RenderPipeline UI_TEXT = add(new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
         .withLocation(MeteorClient.identifier("pipeline/ui_text"))
         .withVertexBinding(0, MeteorVertexFormats.POS2_TEXTURE_COLOR).withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
@@ -146,21 +158,60 @@ public abstract class MeteorRenderPipelines {
 
     // Post Process
 
-    public static final RenderPipeline POST_OUTLINE = add(new ExtendedRenderPipelineBuilder()
-        .withLocation(MeteorClient.identifier("pipeline/post/outline"))
-        .withVertexBinding(0, MeteorVertexFormats.POS2).withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
-        .withVertexShader(MeteorClient.identifier("shaders/post-process/base.vsh"))
-        .withFragmentShader(MeteorClient.identifier("shaders/post-process/outline.fsh"))
-        .withBindGroupLayout(BindGroupLayout.builder()
+    public static final int OUTLINE_TILE_SIZE = 16;
+
+    public static final RenderPipeline POST_OUTLINE = outline("outline", false, false);
+    public static final RenderPipeline POST_OUTLINE_DISTANCE = outline("outline_distance", true, false);
+    public static final RenderPipeline POST_OUTLINE_CACHED = outline("outline_cached", true, true);
+
+    private static RenderPipeline outline(String name, boolean distanceField, boolean cached) {
+        var uniforms = BindGroupLayout.builder()
             .withUniform("u_Texture", UniformType.COMBINED_IMAGE_SAMPLER)
             .withUniform("PostData", UniformType.UNIFORM_BUFFER)
-            .withUniform("OutlineData", UniformType.UNIFORM_BUFFER)
-            .build())
-        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
-        .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
-        .withCull(false)
-        .build()
-    );
+            .withUniform("OutlineData", UniformType.UNIFORM_BUFFER);
+        if (cached) {
+            uniforms.withUniform("u_RowOffsets", UniformType.COMBINED_IMAGE_SAMPLER)
+                .withUniform("u_ActiveTiles", UniformType.COMBINED_IMAGE_SAMPLER);
+        }
+
+        var builder = new ExtendedRenderPipelineBuilder()
+            .withLocation(MeteorClient.identifier("pipeline/post/" + name))
+            .withVertexBinding(0, MeteorVertexFormats.POS2).withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+            .withVertexShader(MeteorClient.identifier("shaders/post-process/base.vsh"))
+            .withFragmentShader(MeteorClient.identifier("shaders/post-process/outline.fsh"))
+            .withBindGroupLayout(uniforms.build())
+            .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+            .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+            .withCull(false);
+        if (distanceField) builder.withShaderDefine("DISTANCE_FIELD");
+        if (cached) builder.withShaderDefine("ROW_OFFSETS").withShaderDefine("OUTLINE_TILE_SIZE", OUTLINE_TILE_SIZE);
+        return add(builder.build());
+    }
+
+    public static final RenderPassLayout OUTLINE_CACHE_LAYOUT =
+        RenderPassLayout.simple("Project U ESP cache", GpuFormat.R8_UNORM);
+
+    public static final RenderPipeline POST_OUTLINE_ROW = outlineCachePass("outline_row", true);
+    public static final RenderPipeline POST_OUTLINE_TILES = outlineCachePass("outline_tiles", false);
+
+    private static RenderPipeline outlineCachePass(String name, boolean readsTiles) {
+        var uniforms = BindGroupLayout.builder()
+            .withUniform("u_Texture", UniformType.COMBINED_IMAGE_SAMPLER)
+            .withUniform("PostData", UniformType.UNIFORM_BUFFER)
+            .withUniform("OutlineData", UniformType.UNIFORM_BUFFER);
+        if (readsTiles) uniforms.withUniform("u_ActiveTiles", UniformType.COMBINED_IMAGE_SAMPLER);
+        return add(new ExtendedRenderPipelineBuilder()
+            .withLocation(MeteorClient.identifier("pipeline/post/" + name))
+            .withVertexBinding(0, MeteorVertexFormats.POS2).withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+            .withVertexShader(MeteorClient.identifier("shaders/post-process/base.vsh"))
+            .withFragmentShader(MeteorClient.identifier("shaders/post-process/" + name + ".fsh"))
+            .withBindGroupLayout(uniforms.build())
+            .withShaderDefine("OUTLINE_TILE_SIZE", OUTLINE_TILE_SIZE)
+            .withColorTargetState(ColorTargetState.DEFAULT)
+            .withCull(false)
+            .build()
+        );
+    }
 
     public static final RenderPipeline POST_IMAGE = add(new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
         .withLocation(MeteorClient.identifier("pipeline/post/image"))
@@ -262,7 +313,9 @@ public abstract class MeteorRenderPipelines {
 
         try (PipelineBuilder pipelineBuilder = new PipelineBuilder(device)) {
             for (RenderPipeline pipeline : PIPELINES) {
-                for (RenderPassLayout.Subpass subpass : subpasses) {
+                var layouts = pipeline == POST_OUTLINE_ROW || pipeline == POST_OUTLINE_TILES
+                    ? List.of(OUTLINE_CACHE_LAYOUT.subpass(0)) : subpasses;
+                for (RenderPassLayout.Subpass subpass : layouts) {
                     CompiledRenderPipeline compiled = pipelineBuilder.compilePipeline(pipeline, subpass, shaderSource).finishCompile();
                     cache.insert(new PipelineCache.Key(pipeline, subpass), compiled);
                 }

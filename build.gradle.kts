@@ -139,8 +139,53 @@ listOf("api", "implementation", "include").forEach { configName ->
     }
 }
 
+val regression = sourceSets.create("regression") {
+    java.srcDir("tests/java")
+    resources.srcDir("tests/resources")
+    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
+    runtimeClasspath += sourceSets.main.get().runtimeClasspath
+}
+
+val regressionChecks = tasks.register("regressionChecks") {
+    group = "verification"
+    description = "Runs standalone client regression checks in isolated JVMs."
+}
+
+val regressionRoot = file("tests/java")
+fileTree(regressionRoot) {
+    include("**/*Test.java")
+    // This fixture needs the loaded client and is run by runGuiRegression.
+    exclude("**/GuiInteractionRegressionTest.java")
+}.files.sortedBy { it.path }.forEach { source ->
+    val className = source.relativeTo(regressionRoot).invariantSeparatorsPath.removeSuffix(".java").replace('/', '.')
+    val check = tasks.register<JavaExec>("run${className.substringAfterLast('.')}") {
+        group = "verification"
+        classpath = regression.runtimeClasspath
+        mainClass.set(className)
+        enableAssertions = true
+        if (className.endsWith(".MeshBuilderCapacityTest")) systemProperty("meteor.render.debug", "true")
+        javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    }
+    regressionChecks.configure { dependsOn(check) }
+}
+
+tasks.check { dependsOn(regressionChecks) }
+
 loom {
     accessWidenerPath = file("src/main/resources/meteor-client.classtweaker")
+
+    mods {
+        create("project-u-regression") { sourceSet(regression) }
+    }
+
+    runs {
+        create("guiRegression") {
+            client()
+            source(regression)
+            runDir("build/gui-regression")
+            vmArg("-Dprojectu.guiRegression=true")
+        }
+    }
 }
 
 fun toMinecraftCompat(version: String): String {

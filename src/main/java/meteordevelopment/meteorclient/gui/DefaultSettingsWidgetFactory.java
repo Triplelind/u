@@ -116,7 +116,9 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
         RemoveInfo removeInfo = null;
 
         for (Setting<?> setting : group) {
-            if (!Strings.CI.contains(setting.title, filter)) continue;
+            String title = setting.module instanceof meteordevelopment.meteorclient.systems.modules.render.Blur && setting.name.equals("meteor")
+                ? "U Screens" : setting.title;
+            if (!Strings.CI.contains(title, filter)) continue;
 
             boolean visible = setting.isVisible();
             setting.lastWasVisible = visible;
@@ -125,7 +127,7 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
                 removeInfo.markRowForRemoval();
             }
 
-            table.add(theme.label(setting.title)).top().marginTop(settingTitleTopMargin()).widget().tooltip = setting.description;
+            table.add(theme.label(title)).top().marginTop(settingTitleTopMargin()).widget().tooltip = setting.description;
 
             Factory factory = getFactory(setting.getClass());
             if (factory != null) factory.create(table, setting);

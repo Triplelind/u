@@ -5,16 +5,24 @@
 
 package meteordevelopment.meteorclient.utils.render;
 
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /** Places projected labels without changing or suppressing their world markers. */
 public final class WorldMarkerLabelLayout {
     private static final double GAP = 3;
     private static final double CELL_SIZE = 32;
-    private final Map<Long, List<Rect>> cells = new HashMap<>();
+    private static final int MAX_REUSABLE_BUCKETS = 1024;
+    private final Long2ObjectOpenHashMap<IntArrayList> cells = new Long2ObjectOpenHashMap<>();
+    private final List<IntArrayList> buckets = new ArrayList<>();
+    private final List<Rect> rectangles = new ArrayList<>();
+    private final IntArrayList lastQuery = new IntArrayList();
+    private int bucketsUsed;
+    private int query;
 
     public record Rect(double left, double top, double width, double height) {
         public double right() { return left + width; }
@@ -25,7 +33,35 @@ public final class WorldMarkerLabelLayout {
         }
     }
 
-    public void clear() { cells.clear(); }
+    public void clear() {
+        cells.clear();
+        rectangles.clear();
+        lastQuery.clear();
+        bucketsUsed = 0;
+        query = 0;
+    }
+
+    /** Reserves an existing HUD rectangle for layouts that avoid overlaps. */
+    public void reserve(double left, double top, double width, double height) {
+        if (width > 0 && height > 0) add(new Rect(left, top, width, height));
+    }
+
+    /** Places a label close to its anchor, or leaves it out when that area is crowded. */
+    public Rect tryPlaceNear(double anchorX, double anchorY, double width, double height, double screenWidth, double screenHeight, double topInset, double bottomInset) {
+        if (width > screenWidth || height > screenHeight) return null;
+        double minTop = Math.min(Math.max(0, topInset), Math.max(0, screenHeight - height));
+        double maxTop = Math.max(minTop, screenHeight - Math.max(0, bottomInset) - height);
+        double left = clamp(anchorX - width / 2, 0, Math.max(0, screenWidth - width));
+        double desiredTop = clamp(anchorY - height, minTop, maxTop);
+        for (int row = 0; row < 3; row++) {
+            double top = desiredTop - row * (height + GAP);
+            if (top < minTop) break;
+            if (nextTop(left, top, width, height, true) == top) {
+                return add(new Rect(left, top, width, height));
+            }
+        }
+        return null;
+    }
 
     public Rect place(double anchorX, double anchorY, double width, double height, double screenWidth, double screenHeight, double topInset, double bottomInset) {
         double minTop = Math.min(Math.max(0, topInset), Math.max(0, screenHeight - height));
@@ -41,41 +77,72 @@ public final class WorldMarkerLabelLayout {
             if (i > 0 && (left == desiredLeft || (shift > 0 && left == 0) || (shift < 0 && left == maxLeft))) continue;
             double top = desiredTop;
             while (top >= minTop) {
-                Rect candidate = new Rect(left, top, width, height);
-                double nextTop = nextTop(candidate);
-                if (nextTop == top) {
-                    add(candidate);
-                    return candidate;
-                }
+                double nextTop = nextTop(left, top, width, height, false);
+                if (nextTop == top) return add(new Rect(left, top, width, height));
                 top = nextTop;
             }
         }
         // A saturated screen cannot fit every label. Keep the label and its marker visible.
-        Rect fallback = new Rect(desiredLeft, desiredTop, width, height);
-        add(fallback);
-        return fallback;
+        return add(new Rect(desiredLeft, desiredTop, width, height));
     }
 
-    private double nextTop(Rect candidate) {
-        double next = candidate.top;
-        for (int x = cell(candidate.left - GAP); x <= cell(candidate.right() + GAP); x++) {
-            for (int y = cell(candidate.top - GAP); y <= cell(candidate.bottom() + GAP); y++) {
-                List<Rect> bucket = cells.get(key(x, y));
+    private double nextTop(double left, double top, double width, double height, boolean stopAtFirst) {
+        if (rectangles.isEmpty()) return top;
+        if (++query == 0) {
+            Arrays.fill(lastQuery.elements(), 0, lastQuery.size(), 0);
+            query = 1;
+        }
+
+        double right = left + width, bottom = top + height;
+        int maxX = cell(right + GAP), minY = cell(top - GAP), maxY = cell(bottom + GAP);
+        double next = top;
+        for (int x = cell(left - GAP); x <= maxX; x++) {
+            for (int y = minY; y <= maxY; y++) {
+                IntArrayList bucket = cells.get(key(x, y));
                 if (bucket == null) continue;
-                for (Rect existing : bucket) if (candidate.overlaps(existing)) {
-                    next = Math.min(next, existing.top - candidate.height - GAP);
+                for (int i = 0; i < bucket.size(); i++) {
+                    int id = bucket.getInt(i);
+                    // Wide labels span multiple cells. Check each rectangle once per candidate.
+                    if (lastQuery.getInt(id) == query) continue;
+                    lastQuery.set(id, query);
+                    Rect existing = rectangles.get(id);
+                    if (left < existing.right() + GAP && right + GAP > existing.left
+                        && top < existing.bottom() + GAP && bottom + GAP > existing.top) {
+                        double shifted = existing.top - height - GAP;
+                        if (stopAtFirst && shifted < top) return shifted;
+                        next = Math.min(next, shifted);
+                    }
                 }
             }
         }
         return next;
     }
 
-    private void add(Rect rect) {
-        for (int x = cell(rect.left - GAP); x <= cell(rect.right() + GAP); x++) {
-            for (int y = cell(rect.top - GAP); y <= cell(rect.bottom() + GAP); y++) {
-                cells.computeIfAbsent(key(x, y), _ -> new ArrayList<>()).add(rect);
+    private Rect add(Rect rect) {
+        int id = rectangles.size();
+        rectangles.add(rect);
+        lastQuery.add(0);
+        int maxX = cell(rect.right()), minY = cell(rect.top), maxY = cell(rect.bottom());
+        for (int x = cell(rect.left); x <= maxX; x++) {
+            for (int y = minY; y <= maxY; y++) {
+                long key = key(x, y);
+                IntArrayList bucket = cells.get(key);
+                if (bucket == null) {
+                    bucket = takeBucket();
+                    cells.put(key, bucket);
+                }
+                bucket.add(id);
             }
         }
+        return rect;
+    }
+
+    private IntArrayList takeBucket() {
+        if (bucketsUsed == MAX_REUSABLE_BUCKETS) return new IntArrayList(4);
+        if (bucketsUsed == buckets.size()) buckets.add(new IntArrayList(4));
+        IntArrayList bucket = buckets.get(bucketsUsed++);
+        bucket.clear();
+        return bucket;
     }
 
     private static int cell(double coordinate) { return (int) Math.floor(coordinate / CELL_SIZE); }

@@ -162,8 +162,8 @@ public class AntiAFK extends Module {
         .name("messages")
         .description("The messages to choose from.")
         .defaultValue(
-            "Meteor on top!",
-            "Meteor on crack!"
+            "Project U",
+            "Project U is active."
         )
         .visible(sendMessages::get)
         .build()

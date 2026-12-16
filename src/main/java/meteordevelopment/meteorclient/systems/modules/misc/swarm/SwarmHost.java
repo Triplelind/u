@@ -69,6 +69,11 @@ public class SwarmHost extends Thread {
     }
 
     public void sendMessage(String s) {
+        if (!SwarmCommandPolicy.allowsRemote(s)) {
+            ChatUtils.warningPrefix("Swarm", "Workers accept pathing commands only. Change modules and run other commands locally.");
+            return;
+        }
+
         MeteorExecutor.execute(() -> {
             for (SwarmConnection connection : clientConnections) {
                 if (connection != null) {

@@ -67,7 +67,7 @@ public class Modules extends System<Modules> {
     private boolean deactivating = false;
 
     public Modules() {
-        super("modules");
+        super("modules", true);
     }
 
     public static Modules get() {
@@ -574,6 +574,8 @@ public class Modules extends System<Modules> {
         add(new BuildHeight());
         add(new Collisions());
         add(new ChunkInsights());
+        add(new ClearedAreas());
+        add(new StorageActivity());
         add(new EChestFarmer());
         add(new EndermanLook());
         add(new Flamethrower());
@@ -595,6 +597,7 @@ public class Modules extends System<Modules> {
 
     private void initMisc() {
         add(new AntiPacketKick());
+        add(new OpSec());
         add(new AutoReconnect());
         add(new BetterBeacons());
         add(new BetterChat());

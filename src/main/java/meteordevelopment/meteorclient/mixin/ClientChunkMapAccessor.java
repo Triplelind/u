@@ -16,4 +16,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 public interface ClientChunkMapAccessor {
     @Accessor("chunks")
     AtomicReferenceArray<LevelChunk> meteor$getChunks();
+
+    @Accessor("chunkRadius")
+    int meteor$getChunkRadius();
+
+    @Accessor("viewCenterX")
+    int meteor$getViewCenterX();
+
+    @Accessor("viewCenterZ")
+    int meteor$getViewCenterZ();
 }

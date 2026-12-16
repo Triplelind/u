@@ -26,7 +26,7 @@ import static meteordevelopment.meteorclient.MeteorClient.mc;
 import static org.lwjgl.system.MemoryUtil.*;
 
 public class MeshBuilder {
-    private static final boolean DEBUG = FabricLoader.getInstance().isDevelopmentEnvironment() || Boolean.getBoolean("meteor.render.debug");
+    private static final boolean DEBUG = Boolean.getBoolean("meteor.render.debug") || FabricLoader.getInstance().isDevelopmentEnvironment();
 
     public double alpha = 1;
 
@@ -185,11 +185,11 @@ public class MeshBuilder {
         }
 
         if (vertices == null || indices == null) {
-            allocateBuffers(256 * 4, 512 * indexType.bytes);
+            allocateBuffers(Math.max(256 * 4, vertexCount), Math.max(512 * indexType.bytes, indexCount));
             return;
         }
 
-        if ((vertexI + vertexCount) * primitiveVerticesSize >= vertices.capacity()) {
+        if ((vertexI + vertexCount) * primitiveVerticesSize > vertices.capacity()) {
             int offset = getVerticesOffset();
             int newSize = Math.max(vertices.capacity() * 2, vertices.capacity() + vertexCount * primitiveVerticesSize);
             ByteBuffer newVertices = BufferUtils.createByteBuffer(newSize);
@@ -200,7 +200,7 @@ public class MeshBuilder {
             verticesPointer = verticesPointerStart + offset;
         }
 
-        if ((indicesCount + indexCount) * indexType.bytes >= indices.capacity()) {
+        if ((indicesCount + indexCount) * indexType.bytes > indices.capacity()) {
             int newSize = Math.max(indices.capacity() * 2, indices.capacity() + indexCount * indexType.bytes);
 
             ByteBuffer newIndices = BufferUtils.createByteBuffer(newSize);

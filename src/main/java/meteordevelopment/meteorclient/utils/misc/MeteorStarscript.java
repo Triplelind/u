@@ -85,8 +85,8 @@ public class MeteorStarscript {
         ss.set("time", () -> Value.string(LocalTime.now().format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))));
         ss.set("cps", () -> Value.number(CPSUtils.getCpsAverage()));
 
-        // Meteor
-        ss.set("meteor", new ValueMap()
+        // Keep the legacy name for existing scripts and offer a U name for new ones.
+        ValueMap client = new ValueMap()
             .set("name", MeteorClient.NAME)
             .set("version", MeteorClient.VERSION != null ? (MeteorClient.BUILD_NUMBER.isEmpty() ? MeteorClient.VERSION.toString() : MeteorClient.VERSION + " " + MeteorClient.BUILD_NUMBER) : "")
             .set("modules", () -> Value.number(Modules.get().getAll().size()))
@@ -94,8 +94,8 @@ public class MeteorStarscript {
             .set("is_module_active", MeteorStarscript::isModuleActive)
             .set("get_module_info", MeteorStarscript::getModuleInfo)
             .set("get_module_setting", MeteorStarscript::getModuleSetting)
-            .set("prefix", MeteorStarscript::getMeteorPrefix)
-        );
+            .set("prefix", MeteorStarscript::getMeteorPrefix);
+        registerClientAliases(ss, client);
 
         // Baritone
         if (BaritoneUtils.IS_AVAILABLE) {
@@ -240,6 +240,11 @@ public class MeteorStarscript {
         return run(script, new StringBuilder());
     }
 
+    static void registerClientAliases(Starscript script, ValueMap client) {
+        script.set("meteor", client);
+        script.set("u", client);
+    }
+
     // Errors
 
     public static void printChatError(int i, Error error) {
@@ -349,9 +354,9 @@ public class MeteorStarscript {
     }
 
     private static Value getModuleInfo(Starscript ss, int argCount) {
-        if (argCount != 1) ss.error("meteor.get_module_info() requires 1 argument, got %d.", argCount);
+        if (argCount != 1) ss.error("get_module_info() requires 1 argument, got %d.", argCount);
 
-        Module module = Modules.get().get(ss.popString("First argument to meteor.get_module_info() needs to be a string."));
+        Module module = Modules.get().get(ss.popString("First argument to get_module_info() needs to be a string."));
         if (module != null && module.isActive()) {
             String info = module.getInfoString();
             return Value.string(info == null ? "" : info);
@@ -361,17 +366,17 @@ public class MeteorStarscript {
     }
 
     private static Value getModuleSetting(Starscript ss, int argCount) {
-        if (argCount != 2) ss.error("meteor.get_module_setting() requires 2 arguments, got %d.", argCount);
+        if (argCount != 2) ss.error("get_module_setting() requires 2 arguments, got %d.", argCount);
 
-        var settingName = ss.popString("Second argument to meteor.get_module_setting() needs to be a string.");
-        var moduleName = ss.popString("First argument to meteor.get_module_setting() needs to be a string.");
+        var settingName = ss.popString("Second argument to get_module_setting() needs to be a string.");
+        var moduleName = ss.popString("First argument to get_module_setting() needs to be a string.");
         Module module = Modules.get().get(moduleName);
         if (module == null) {
-            ss.error("Unable to get module %s for meteor.get_module_setting()", moduleName);
+            ss.error("Unable to get module %s for get_module_setting()", moduleName);
         }
         var setting = module.settings.get(settingName);
         if (setting == null) {
-            ss.error("Unable to get setting %s for module %s for meteor.get_module_setting()", settingName, moduleName);
+            ss.error("Unable to get setting %s for module %s for get_module_setting()", settingName, moduleName);
         }
         var value = setting.get();
         return switch (value) {
@@ -384,9 +389,9 @@ public class MeteorStarscript {
     }
 
     private static Value isModuleActive(Starscript ss, int argCount) {
-        if (argCount != 1) ss.error("meteor.is_module_active() requires 1 argument, got %d.", argCount);
+        if (argCount != 1) ss.error("is_module_active() requires 1 argument, got %d.", argCount);
 
-        Module module = Modules.get().get(ss.popString("First argument to meteor.is_module_active() needs to be a string."));
+        Module module = Modules.get().get(ss.popString("First argument to is_module_active() needs to be a string."));
         return Value.bool(module != null && module.isActive());
     }
 

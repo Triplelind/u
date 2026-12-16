@@ -55,7 +55,7 @@ public class Hud extends System<Hud> implements Iterable<HudElement> {
 
     private final Setting<Boolean> hideInMenus = sgGeneral.add(new BoolSetting.Builder()
         .name("hide-in-menus")
-        .description("Hides the meteor hud when in inventory screens or game menus.")
+        .description("Hides the U HUD in inventory screens or game menus.")
         .defaultValue(false)
         .build()
     );
@@ -106,7 +106,7 @@ public class Hud extends System<Hud> implements Iterable<HudElement> {
     private boolean resetToDefaultElements;
 
     public Hud() {
-        super("hud");
+        super("hud", true);
     }
 
     public static Hud get() {

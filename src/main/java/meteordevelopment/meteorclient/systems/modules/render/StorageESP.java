@@ -13,6 +13,9 @@ import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
 import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
+import meteordevelopment.meteorclient.events.world.ChunkUnloadingEvent;
+import meteordevelopment.meteorclient.events.world.ChunkViewChangingEvent;
+import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
 import meteordevelopment.meteorclient.gui.widgets.containers.WVerticalList;
@@ -25,12 +28,14 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.render.MeshBuilderVertexConsumerProvider;
 import meteordevelopment.meteorclient.utils.render.RenderUtils;
 import meteordevelopment.meteorclient.utils.render.SimpleBlockRenderer;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.render.postprocess.PostProcessShaders;
@@ -41,9 +46,11 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
+import net.minecraft.util.profiling.Profiler;
 import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -56,19 +63,71 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import org.joml.Vector3d;
 
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
 public class StorageESP extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgOpened = settings.createGroup("Opened Rendering");
-    private final Set<BlockPos> interactedBlocks = new HashSet<>();
+    private final SettingGroup sgReceipt = settings.createGroup("Marker Receipts");
+    private final SettingGroup sgSightings = settings.createGroup("Storage Sightings");
+    private static final int STORAGE_SCAN_BUDGET = 8192;
+    private final OpenedStorageHistory openedStorage = new OpenedStorageHistory();
+    private ClientLevel scanLevel;
+    private boolean seedStorageScan = true;
     private final StorageBlockStates blockStates = new StorageBlockStates();
     private final StoragePacketReports packetReports = new StoragePacketReports();
+    private final WorldMarkerLabel.CondensedBatch packetLabelBatch = new WorldMarkerLabel.CondensedBatch();
     private final WorldMarkerLabelLayout packetLabelLayout = new WorldMarkerLabelLayout();
     private final Vector3d packetLabelPos = new Vector3d();
     private ClientLevel packetLevel;
+    private final StorageMarkerReceipt receipt = new StorageMarkerReceipt();
+    private final StorageSightings sightings = new StorageSightings(512);
+    private final WorldMarkerLabelLayout sightingLayout = new WorldMarkerLabelLayout();
+    private final WorldMarkerLabel.CondensedBatch sightingLabels = new WorldMarkerLabel.CondensedBatch();
+    private final Vector3d sightingLabelPos = new Vector3d();
+    private ClientLevel sightingLevel;
+    private ClientLevel receiptLevel;
+    private boolean receiptLocked;
+    private Vec3 receiptRayStart, receiptRayEnd;
+    private BlockPos receiptCandidate;
+    private double receiptDistance;
+
+    private final Setting<Keybind> inspectMarker = sgReceipt.add(new KeybindSetting.Builder()
+        .name("inspect-marker")
+        .description("Hold while aiming at a storage block marker to pin its receipt. Hold again away from a marker to review the last pin.")
+        .onChanged(_ -> clearReceipt())
+        .build()
+    );
+
+    private final Setting<Boolean> expertReceipt = sgReceipt.add(new BoolSetting.Builder()
+        .name("expert-receipt")
+        .description("Shows coordinates, data source and the three most recent observations.")
+        .defaultValue(false)
+        .visible(() -> inspectMarker.get().isSet())
+        .build()
+    );
+
+    private final Setting<Boolean> storageSightings = sgSightings.add(new BoolSetting.Builder()
+        .name("last-seen-storage")
+        .description("Remember storage when chunks leave the client cache; its current state is unknown.")
+        .defaultValue(false)
+        .onChanged(_ -> clearSightings())
+        .build());
+
+    private final Setting<Integer> sightingSeconds = sgSightings.add(new IntSetting.Builder()
+        .name("sighting-seconds")
+        .description("How long to keep a last-seen storage location, up to 512 locations.")
+        .defaultValue(120).range(1, 900).sliderRange(1, 300).visible(storageSightings::get).build());
+
+    private final Setting<Boolean> showSightingLabels = sgSightings.add(new BoolSetting.Builder()
+        .name("sighting-labels").description("Show the storage type and time since it was last seen.")
+        .defaultValue(true).visible(storageSightings::get).build());
+
+    private final Setting<SettingColor> sightingColor = sgSightings.add(new ColorSetting.Builder()
+        .name("sighting-color").description("Color for historical storage outlines and labels.")
+        .defaultValue(new SettingColor(255, 190, 65, 220)).visible(storageSightings::get).build());
 
     private final Setting<Mode> mode = sgGeneral.add(new EnumSetting.Builder<Mode>()
         .name("mode")
@@ -107,9 +166,9 @@ public class StorageESP extends Module {
 
     private final Setting<Boolean> blockStateFallback = sgGeneral.add(new BoolSetting.Builder()
         .name("block-state-fallback")
-        .description("Highlights storage blocks identified by their chunk block state, even when the block entity is missing.")
+        .description("Scans received block states over successive ticks to highlight storage even when its block entity is missing.")
         .defaultValue(true)
-        .onChanged(enabled -> { if (!enabled) blockStates.clear(); })
+        .onChanged(enabled -> resetStorageScan())
         .build()
     );
 
@@ -134,6 +193,11 @@ public class StorageESP extends Module {
         .onChanged(enabled -> { if (!enabled) clearPacketReports(); })
         .build()
     );
+
+    private final Setting<Boolean> compactPacketLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("compact-packet-labels")
+        .description("Prioritize newer storage reports, keep labels near their markers, and leave chat and notifications clear.")
+        .defaultValue(false).visible(packetReportMarkers::get).build());
 
     private final Setting<Integer> packetReportSeconds = sgGeneral.add(new IntSetting.Builder()
         .name("packet-report-seconds").description("How long to show each server report.")
@@ -298,17 +362,82 @@ public class StorageESP extends Module {
 
     @Override
     public void onDeactivate() {
-        blockStates.clear();
+        resetStorageScan();
         clearPacketReports();
+        clearReceipt();
+        clearSightings();
     }
 
     @EventHandler
     private void onGameLeft(GameLeftEvent event) {
-        blockStates.clear();
+        openedStorage.clear();
+        resetStorageScan();
         clearPacketReports();
+        clearReceipt();
+        clearSightings();
     }
 
     public boolean wantsPacketReports() { return isActive() && packetReportMarkers.get(); }
+
+    public boolean wantsStorageSightings() { return isActive() && storageSightings.get(); }
+
+    private void clearSightings() {
+        sightings.clear();
+        sightingLayout.clear();
+        sightingLevel = null;
+    }
+
+    private void syncSightings() {
+        if (sightingLevel == mc.level) return;
+        clearSightings();
+        sightingLevel = mc.level;
+    }
+
+    @EventHandler
+    private void onChunkUnloading(ChunkUnloadingEvent event) {
+        if (!wantsStorageSightings() || mc.level == null) return;
+        syncSightings();
+        captureSightings(event.chunk(), System.nanoTime());
+    }
+
+    @EventHandler
+    private void onChunkViewChanging(ChunkViewChangingEvent event) {
+        if (!wantsStorageSightings() || mc.level == null) return;
+        syncSightings();
+        long now = System.nanoTime();
+        for (var candidate : Utils.chunks()) {
+            if (!(candidate instanceof LevelChunk chunk)) continue;
+            var pos = chunk.getPos();
+            if (!StorageSightings.leavesView(pos, event.centerX(), event.centerZ(), event.radius())) continue;
+            // The cache can retain old slots outside the current view. Only capture a chunk
+            // that Minecraft still recognizes as loaded before its view changes.
+            if (mc.level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false) != chunk) continue;
+            captureSightings(chunk, now);
+        }
+    }
+
+    private void captureSightings(LevelChunk chunk, long now) {
+
+        for (BlockEntity entity : chunk.getBlockEntities().values()) {
+            if (entity.isRemoved()) continue;
+            BlockPos pos = entity.getBlockPos();
+            BlockState state = chunk.getBlockState(pos);
+            if (StorageBlockStates.type(state) == entity.getType() && entity.getType().isValid(state)) {
+                sightings.observe(pos, entity.getType(), now);
+            }
+        }
+
+        if (blockStateFallback.get() && scanLevel == mc.level) {
+            for (BlockPos pos : blockStates.positions(chunk)) {
+                BlockState state = chunk.getBlockState(pos);
+                BlockEntityType<?> type = StorageBlockStates.type(state);
+                if (type == null) continue;
+                BlockEntity entity = chunk.getBlockEntities().get(pos);
+                if (entity != null && !entity.isRemoved() && entity.getType() == type) continue;
+                sightings.observe(pos, type, now);
+            }
+        }
+    }
 
     private void clearPacketReports() { packetReports.clear(); packetLevel = null; }
 
@@ -342,20 +471,201 @@ public class StorageESP extends Module {
         packetReports.add(packet.getPos(), type, StoragePacketReports.activityLabel(packetTypeName(type), packet.getB1()), reportTime());
     }
 
+    private void resetStorageScan() {
+        blockStates.clear();
+        scanLevel = null;
+        seedStorageScan = true;
+    }
+
+    private void syncStorageScan() {
+        if (scanLevel != mc.level) {
+            resetStorageScan();
+            scanLevel = mc.level;
+        }
+    }
+
     @EventHandler
     private void onChunkData(ChunkDataEvent event) {
-        // A full chunk packet can replace the sections without replacing the LevelChunk.
-        blockStates.invalidate(event.chunk());
+        if (mc.level == null) return;
+        if (storageSightings.get()) {
+            syncSightings();
+            sightings.onChunkLoaded(event.chunk().getPos());
+        }
+        if (!blockStateFallback.get()) return;
+        syncStorageScan();
+        // Full chunk packets can replace sections in place, including during a partial scan.
+        blockStates.restart(event.chunk());
+        // Observe the refresh before the scanner can finish it on the next tick.
+        BlockPos pos = receipt.pos();
+        if (receiptLevel == mc.level && pos != null
+            && SectionPos.blockToSectionCoord(pos.getX()) == event.chunk().getPos().x()
+            && SectionPos.blockToSectionCoord(pos.getZ()) == event.chunk().getPos().z()) updateReceipt();
+    }
+
+    @EventHandler
+    private void onTick(TickEvent.Post event) {
+        if (mc.level == null) return;
+        syncReceiptLevel();
+        if (storageSightings.get()) {
+            syncSightings();
+            sightings.expire(System.nanoTime(), sightingSeconds.get() * 1_000_000_000L);
+        }
+        if (!blockStateFallback.get()) {
+            updateReceipt();
+            return;
+        }
+        syncStorageScan();
+        if (seedStorageScan) {
+            seedStorageScan = false;
+            for (var access : Utils.chunks()) if (access instanceof LevelChunk chunk) blockStates.queue(chunk);
+        }
+        var chunks = mc.level.getChunkSource();
+        blockStates.tick(STORAGE_SCAN_BUDGET, pos -> chunks.getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false));
+        updateReceipt();
+    }
+
+    private Set<BlockPos> openedBlocks() {
+        var connection = mc.getConnection();
+        return connection == null || mc.level == null ? Set.of() : openedStorage.in(connection, mc.level.dimension());
     }
 
     @EventHandler
     private void onBlockUpdate(BlockUpdateEvent event) {
-        if (!blockStateFallback.get() || mc.level == null || event.oldState == null) return;
-        if (StorageBlockStates.type(event.oldState) == StorageBlockStates.type(event.newState)) return;
-
+        if (mc.level == null || event.oldState == null) return;
         BlockPos pos = event.pos;
-        LevelChunk chunk = mc.level.getChunkSource().getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()), ChunkStatus.FULL, false);
-        if (chunk != null) blockStates.update(chunk, pos, event.newState);
+        if (blockStateFallback.get() && StorageBlockStates.type(event.oldState) != StorageBlockStates.type(event.newState)) {
+            LevelChunk chunk = loadedChunkAt(pos);
+            if (chunk != null) blockStates.update(chunk, pos, event.newState);
+        }
+        if (receiptLevel == mc.level && pos.equals(receipt.pos()) && event.oldState.getBlock() != event.newState.getBlock()) {
+            updateReceipt();
+        }
+    }
+
+    private void clearReceipt() {
+        receipt.clear();
+        receiptLevel = null;
+        receiptLocked = false;
+        receiptRayStart = null;
+        receiptRayEnd = null;
+        receiptCandidate = null;
+    }
+
+    private void syncReceiptLevel() {
+        if (receiptLevel == mc.level) return;
+        clearReceipt();
+        receiptLevel = mc.level;
+    }
+
+    private boolean inspecting() {
+        return mc.level != null && mc.gui.screen() == null && !mc.gui.hud.isHidden() && inspectMarker.get().isPressed();
+    }
+
+    private LevelChunk loadedChunkAt(BlockPos pos) {
+        return mc.level.getChunkSource().getChunk(SectionPos.blockToSectionCoord(pos.getX()),
+            SectionPos.blockToSectionCoord(pos.getZ()), ChunkStatus.FULL, false);
+    }
+
+    private void updateReceipt() {
+        BlockPos pos = receipt.pos();
+        if (pos == null) return;
+
+        LevelChunk chunk = loadedChunkAt(pos);
+        if (chunk == null) {
+            receipt.observe(StorageMarkerReceipt.Status.Unloaded, null, reportTime());
+            return;
+        }
+
+        BlockState state = chunk.getBlockState(pos);
+        var entity = chunk.getBlockEntities().get(pos);
+        boolean validEntity = entity != null && !entity.isRemoved() && entity.getType().isValid(state);
+        var type = validEntity ? entity.getType() : StorageBlockStates.type(state);
+        StorageMarkerReceipt.Status status;
+        if (type == null) status = StorageMarkerReceipt.Status.Changed;
+        else if (storageColor(type) == null) status = StorageMarkerReceipt.Status.Filtered;
+        else if (hideOpened.get() && openedBlocks().contains(pos)) status = StorageMarkerReceipt.Status.HiddenOpened;
+        else if (validEntity) status = StorageMarkerReceipt.Status.BlockEntity;
+        else if (!blockStateFallback.get()) status = StorageMarkerReceipt.Status.FallbackOff;
+        else if (blockStates.positions(chunk).contains(pos)) status = StorageMarkerReceipt.Status.BlockState;
+        else if (blockStates.isPending(chunk)) status = StorageMarkerReceipt.Status.Scanning;
+        else status = StorageMarkerReceipt.Status.NotIndexed;
+
+        receipt.observe(status, state.getBlock(), reportTime());
+    }
+
+    private void beginReceiptSelection() {
+        syncReceiptLevel();
+        if (!inspecting()) {
+            receiptLocked = false;
+            return;
+        }
+        if (receiptLocked) return;
+        var camera = mc.gameRenderer.mainCamera();
+        receiptRayStart = camera.position();
+        receiptRayEnd = receiptRayStart.add(Vec3.directionFromRotation(camera.xRot(), camera.yRot()).scale(4_096));
+        receiptCandidate = null;
+        receiptDistance = Double.POSITIVE_INFINITY;
+    }
+
+    private void considerReceipt(BlockPos pos, AABB bounds) {
+        if (receiptRayStart == null) return;
+        var hit = bounds.clip(receiptRayStart, receiptRayEnd);
+        if (hit.isEmpty() && !bounds.contains(receiptRayStart)) return;
+        double distance = hit.isPresent() ? receiptRayStart.distanceToSqr(hit.get()) : 0;
+        if (distance >= receiptDistance) return;
+        receiptDistance = distance;
+        receiptCandidate = pos;
+    }
+
+    private void finishReceiptSelection() {
+        if (receiptCandidate != null) {
+            receipt.select(receiptCandidate);
+            receiptLocked = true;
+            updateReceipt();
+        }
+        receiptRayStart = null;
+        receiptRayEnd = null;
+        receiptCandidate = null;
+    }
+
+    @EventHandler
+    private void onReceiptOverlay(Render2DEvent event) {
+        if (!inspecting()) return;
+        syncReceiptLevel();
+        var current = receipt.current();
+        List<String> lines = new ArrayList<>();
+        lines.add(receiptLocked ? "Marker receipt" : current != null ? "Last selected marker" : "Marker receipt");
+        if (current == null) lines.add("Aim at a storage block marker to inspect it.");
+        else {
+            lines.add(current.status().label);
+            if (expertReceipt.get()) {
+                lines.add(receipt.pos().toShortString());
+                long now = reportTime();
+                for (var observation : receipt.history()) {
+                    String block = observation.block() == null ? "" : " | " + BuiltInRegistries.BLOCK.getKey(observation.block()).getPath();
+                    lines.add(Math.max(0, now - observation.millis()) / 1000 + "s: " + observation.status().source + block);
+                }
+            }
+        }
+
+        int lineHeight = mc.font.lineHeight + 2;
+        int maxWidth = event.screenWidth - 16;
+        int visible = Math.min(lines.size(), (event.screenHeight - 16) / lineHeight);
+        if (maxWidth < 20 || visible < 1) return;
+        int width = 0;
+        for (int i = 0; i < visible; i++) {
+            String line = lines.get(i);
+            if (mc.font.width(line) > maxWidth) {
+                line = mc.font.plainSubstrByWidth(line, maxWidth - mc.font.width("...")) + "...";
+                lines.set(i, line);
+            }
+            width = Math.max(width, mc.font.width(line));
+        }
+        int x = (event.screenWidth - width) / 2;
+        event.graphics.fill(x - 4, 4, x + width + 4, 12 + visible * lineHeight, 0xE0181B21);
+        for (int i = 0; i < visible; i++) {
+            event.graphics.text(mc.font, lines.get(i), x, 8 + i * lineHeight, i == 0 ? 0xFF8ADFFC : 0xFFF0F2F5);
+        }
     }
 
     @Override
@@ -365,7 +675,7 @@ public class StorageESP extends Module {
         // Button to Clear Interacted Blocks
         WButton clear = list.add(theme.button("Clear Rendering Cache")).expandX().widget();
 
-        clear.action = interactedBlocks::clear;
+        clear.action = openedStorage::clear;
 
         return list;
     }
@@ -378,7 +688,9 @@ public class StorageESP extends Module {
         BlockState state = mc.level.getBlockState(pos);
         if (blockEntity == null && (!blockStateFallback.get() || StorageBlockStates.type(state) == null)) return;
 
-        interactedBlocks.add(pos);
+        if (mc.getConnection() == null) return;
+        var interactedBlocks = openedBlocks();
+        interactedBlocks.add(pos.immutable());
         if (isChest(state) && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
             interactedBlocks.add(pos.relative(ChestBlock.getConnectedDirection(state)));
         }
@@ -386,7 +698,9 @@ public class StorageESP extends Module {
 
     @EventHandler
     private void onRender(Render3DEvent event) {
+        beginReceiptSelection();
         count = 0;
+        var interactedBlocks = openedBlocks();
 
         for (var chunkAccess : Utils.chunks()) {
             if (!(chunkAccess instanceof LevelChunk chunk)) continue;
@@ -397,18 +711,20 @@ public class StorageESP extends Module {
                 BlockPos pos = blockEntity.getBlockPos();
                 BlockState state = chunk.getBlockState(pos);
                 if (!blockEntity.getType().isValid(state)) continue;
-                renderStorageBlock(event, pos, state, blockEntity, storageColor(blockEntity.getType()));
+                renderStorageBlock(event, pos, state, blockEntity, storageColor(blockEntity.getType()), interactedBlocks);
             }
 
-            if (!blockStateFallback.get()) continue;
+            if (!blockStateFallback.get() || scanLevel != mc.level) continue;
             for (BlockPos pos : blockStates.positions(chunk)) {
                 BlockState state = chunk.getBlockState(pos);
                 BlockEntityType<?> type = StorageBlockStates.type(state);
                 BlockEntity blockEntity = blockEntities.get(pos);
                 if (blockEntity != null && !blockEntity.isRemoved() && blockEntity.getType() == type) continue;
-                renderStorageBlock(event, pos, state, null, storageColor(type));
+                renderStorageBlock(event, pos, state, null, storageColor(type), interactedBlocks);
             }
         }
+
+        finishReceiptSelection();
 
         if (storageVehicles.get() || shulkerItems.get() || storageDisplays.get()) {
             for (Entity entity : mc.level.entitiesForRendering()) {
@@ -447,15 +763,13 @@ public class StorageESP extends Module {
             }
         }
 
-        if (mode.get() == Mode.Shader && count > 0) {
-            MeshRenderer.begin()
-                .attachments(PostProcessShaders.STORAGE_OUTLINE.framebuffer)
-                .clearColor(Color.CLEAR)
-                .pipeline(MeteorRenderPipelines.WORLD_COLORED)
-                .mesh(mesh, event.matrices)
-                .end();
+        if (mesh.isBuilding()) renderStorageMask(event);
 
-            PostProcessShaders.STORAGE_OUTLINE.render();
+        if (storageSightings.get() && sightingLevel == mc.level) {
+            for (var sighting : sightings.newestFirst()) {
+                if (!showSighting(sighting, interactedBlocks)) continue;
+                drawSighting(event, sighting.pos());
+            }
         }
 
         if (packetReportMarkers.get()) {
@@ -470,21 +784,94 @@ public class StorageESP extends Module {
         }
     }
 
+    private void renderStorageMask(Render3DEvent event) {
+        mesh.end();
+        // A selected block entity can emit no triangles. Do not sample the old mask.
+        if (mesh.getIndicesCount() == 0) return;
+
+        var profiler = Profiler.get();
+        profiler.push("project_u_storage_mask");
+        try {
+            MeshRenderer.begin()
+                .attachments(PostProcessShaders.STORAGE_OUTLINE.framebuffer)
+                .clearColor(Color.CLEAR)
+                .pipeline(MeteorRenderPipelines.WORLD_COLORED)
+                .mesh(mesh, event.matrices)
+                .end();
+
+            PostProcessShaders.STORAGE_OUTLINE.render();
+        } finally {
+            profiler.pop();
+        }
+    }
+
+    private boolean showSighting(StorageSightings.Sighting sighting, Set<BlockPos> interactedBlocks) {
+        BlockPos pos = sighting.pos();
+        return storageColor(sighting.type()) != null && (!hideOpened.get() || !interactedBlocks.contains(pos))
+            && loadedChunkAt(pos) == null;
+    }
+
+    private void drawSighting(Render3DEvent event, BlockPos pos) {
+        // A broken frame separates historical locations from confirmed storage boxes.
+        double x = pos.getX(), y = pos.getY() + 1.02, z = pos.getZ();
+        Color color = sightingColor.get();
+        double dash = 0.22;
+        for (int i = 0; i < 2; i++) {
+            double edge = i == 0 ? 0 : 1;
+            event.renderer.line(x, y, z + edge, x + dash, y, z + edge, color);
+            event.renderer.line(x + 1 - dash, y, z + edge, x + 1, y, z + edge, color);
+            event.renderer.line(x + edge, y, z, x + edge, y, z + dash, color);
+            event.renderer.line(x + edge, y, z + 1 - dash, x + edge, y, z + 1, color);
+        }
+    }
+
+    @EventHandler
+    private void onSightingLabels(Render2DEvent event) {
+        if (!storageSightings.get() || !showSightingLabels.get() || sightingLevel != mc.level || mc.player == null) return;
+        if (sightings.newestFirst().isEmpty()) return;
+        sightingLayout.clear();
+        WorldMarkerHudSpace.reserve(sightingLayout, event.graphics);
+        sightingLabels.begin(event.graphics);
+        var interactedBlocks = openedBlocks();
+        long now = System.nanoTime();
+        for (var sighting : sightings.newestFirst()) {
+            if (!showSighting(sighting, interactedBlocks)) continue;
+            BlockPos pos = sighting.pos();
+            long age = Math.max(0, now - sighting.seenAtNanos()) / 1_000_000_000L;
+            String text = "Last seen: " + packetTypeName(sighting.type()) + " (" + age + "s)";
+            sightingLabelPos.set(pos.getX() + 0.5, pos.getY() + 1.15, pos.getZ() + 0.5);
+            sightingLabels.add(sightingLabelPos, text, sightingColor.get(), sightingLayout, false);
+        }
+        sightingLabels.end(event.graphics);
+    }
+
     @EventHandler
     private void onPacketLabels(Render2DEvent event) {
         if (!packetReportMarkers.get() || mc.level == null || mc.player == null) return;
         syncPacketLevel();
         packetReports.expire(reportTime(), packetReportSeconds.get() * 1000L);
+        if (packetReports.reports().isEmpty()) return;
         packetLabelLayout.clear();
-        for (StoragePacketReports.Report report : packetReports.reports()) {
+        var interactedBlocks = openedBlocks();
+        boolean compact = compactPacketLabels.get();
+        if (compact) {
+            WorldMarkerHudSpace.reserve(packetLabelLayout, event.graphics);
+            packetLabelBatch.begin(event.graphics);
+        }
+
+        var reports = compact ? packetReports.newestFirst() : packetReports.reports();
+        for (StoragePacketReports.Report report : reports) {
             if (storageColor(report.type()) == null || (hideOpened.get() && interactedBlocks.contains(report.pos()))) continue;
             packetLabelPos.set(report.pos().getX() + 0.5, report.pos().getY() + 1.05, report.pos().getZ() + 0.5);
-            WorldMarkerLabel.draw(event.graphics, packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout);
+            if (compact) packetLabelBatch.add(packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout, false);
+            else WorldMarkerLabel.draw(event.graphics, packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout);
         }
+
+        if (compact) packetLabelBatch.end(event.graphics, true);
     }
 
 
-    private void renderStorageBlock(Render3DEvent event, BlockPos pos, BlockState state, BlockEntity blockEntity, Color color) {
+    private void renderStorageBlock(Render3DEvent event, BlockPos pos, BlockState state, BlockEntity blockEntity, Color color, Set<BlockPos> interactedBlocks) {
         if (color == null) return;
         if (blockEntity instanceof ShelfBlockEntity shelf && !shelf.isEmpty()) color = stockedShelfColor.get();
         if (interactedBlocks.contains(pos)) {
@@ -497,6 +884,7 @@ public class StorageESP extends Module {
         double z = pos.getZ() + 0.5;
         if (!prepareColors(color, x, y, z)) return;
         drawTracer(event, x, y, z);
+        if (receiptRayStart != null) considerReceipt(pos, new AABB(pos));
 
         if (mode.get() == Mode.Shader && blockEntity != null) {
             vertexConsumerProvider.setColor(lineColor);

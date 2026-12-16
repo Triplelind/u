@@ -13,6 +13,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.IndexType;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
@@ -41,6 +42,7 @@ public class MeshRenderer {
     private GpuTextureView colorAttachment;
     private GpuTextureView depthAttachment;
     private @Nullable Color clearColor;
+    private @Nullable RenderPassLayout colorOnlyLayout;
     private RenderPipeline pipeline;
     private @Nullable MeshBuilder mesh;
     private @Nullable GpuBufferSlice vertexBuffer;
@@ -78,6 +80,11 @@ public class MeshRenderer {
 
     public MeshRenderer clearColor(Color color) {
         clearColor = color;
+        return this;
+    }
+
+    public MeshRenderer colorOnlyLayout(RenderPassLayout layout) {
+        colorOnlyLayout = layout;
         return this;
     }
 
@@ -178,9 +185,7 @@ public class MeshRenderer {
 
             GpuBufferSlice meshData = MeshUniforms.write(RenderUtils.projection, RenderSystem.getModelViewStack());
 
-            try (RenderPass pass = (depthAttachment != null && pipeline.wantsDepthTexture()) ?
-                encoder.createRenderPass(() -> "Meteor MeshRenderer", RenderPassLayouts.COLOR_DEPTH, colorAttachment, clearColor, depthAttachment, OptionalDouble.empty()) :
-                encoder.createRenderPass(() -> "Meteor MeshRenderer", RenderPassLayouts.COLOR_ONLY, colorAttachment, clearColor)) {
+            try (RenderPass pass = beginPass(encoder, clearColor)) {
 
                 pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
                 pass.setUniform("MeshData", meshData);
@@ -206,6 +211,7 @@ public class MeshRenderer {
         colorAttachment = null;
         depthAttachment = null;
         clearColor = null;
+        colorOnlyLayout = null;
         pipeline = null;
         mesh = null;
         vertexBuffer = null;
@@ -216,6 +222,17 @@ public class MeshRenderer {
         samplers.clear();
 
         taken = false;
+    }
+
+    private RenderPass beginPass(CommandEncoder encoder, Optional<Vector4fc> clear) {
+        if (colorOnlyLayout != null) {
+            return encoder.createRenderPass(() -> "Project U MeshRenderer", colorOnlyLayout, colorAttachment, clear);
+        }
+        if (depthAttachment != null && pipeline.wantsDepthTexture()) {
+            return encoder.createRenderPass(() -> "Project U MeshRenderer", RenderPassLayouts.COLOR_DEPTH,
+                colorAttachment, clear, depthAttachment, OptionalDouble.empty());
+        }
+        return encoder.createRenderPass(() -> "Project U MeshRenderer", RenderPassLayouts.COLOR_ONLY, colorAttachment, clear);
     }
 
     private int getFirstIndex(GpuBufferSlice indexBuffer) {

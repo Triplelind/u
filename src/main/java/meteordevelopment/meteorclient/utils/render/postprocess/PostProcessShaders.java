@@ -24,9 +24,10 @@ public class PostProcessShaders {
     }
 
     public static void beginRender() {
-        CHAMS.clearTexture();
-        ENTITY_OUTLINE.clearTexture();
-        STORAGE_OUTLINE.clearTexture();
+        // The 26.4 outline pass clears each mask when it writes. Empty frames need
+        // only to invalidate the previous mask, not to touch its GPU texture.
+        CHAMS.beginFrame();
+        ENTITY_OUTLINE.beginFrame();
     }
 
     public static void submitEntityVertices() {

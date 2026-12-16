@@ -31,8 +31,8 @@ import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.util.profiling.Profiler;
 import net.minecraft.world.entity.Entity;
-import org.joml.Vector4f;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.At;
@@ -87,17 +87,6 @@ public abstract class LevelRendererMixin implements ILevelRenderer {
 
     @Inject(method = "submitEntities", at = @At("TAIL"))
     private void onSubmitEntities(PoseStack poseStack, LevelRenderState levelRenderState, SubmitNodeCollector output, CallbackInfo ci) {
-        if (renderDispatcher == null) {
-            outlineRenderBuffers = new RenderBuffers(0);
-            renderDispatcher = new FeatureRenderDispatcher(
-                outlineRenderBuffers,
-                mc.getModelManager(),
-                mc.getAtlasManager(),
-                mc.font,
-                mc.gameRenderer.gameRenderState()
-            );
-        }
-
         draw(levelRenderState, poseStack, PostProcessShaders.CHAMS, chamsRenderCommandQueue, _ -> Color.WHITE);
         draw(levelRenderState, poseStack, PostProcessShaders.ENTITY_OUTLINE, entityOutlineRenderCommandQueue, entity -> Modules.get().get(ESP.class).getColor(entity));
     }
@@ -139,15 +128,27 @@ public abstract class LevelRendererMixin implements ILevelRenderer {
     private void drawOutline(EntityShader shader, OutlineRenderCommandQueue commandQueue) {
         if (commandQueue.submitsPerOrder.isEmpty()) return;
 
+        if (renderDispatcher == null) {
+            outlineRenderBuffers = new RenderBuffers(0);
+            renderDispatcher = new FeatureRenderDispatcher(
+                outlineRenderBuffers,
+                mc.getModelManager(),
+                mc.getAtlasManager(),
+                mc.font,
+                mc.gameRenderer.gameRenderState()
+            );
+        }
+
+        var profiler = Profiler.get();
+        profiler.push("project_u_entity_mask");
         meteor$pushEntityOutlineFramebuffer(shader.framebuffer);
-        try {
-            try (var frame = renderDispatcher.prepareFrame(commandQueue)) {
-                executeOutline(frame);
-                shader.markContent();
-            }
+        try (var frame = renderDispatcher.prepareFrame(commandQueue)) {
+            executeOutline(frame);
+            shader.markContent();
         } finally {
             commandQueue.submitsPerOrder.clear();
             meteor$popEntityOutlineFramebuffer();
+            profiler.pop();
         }
     }
 

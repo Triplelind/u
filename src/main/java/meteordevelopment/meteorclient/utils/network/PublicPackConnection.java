@@ -47,11 +47,18 @@ public final class PublicPackConnection extends HttpURLConnection {
 
     private InputStream stream;
     private long contentLength = -1;
+    private final CloseableHttpClient client;
 
     public PublicPackConnection(URL url, Proxy proxy) throws IOException {
+        this(url, proxy, CLIENT);
+    }
+
+    // Package-private for exercising the HTTP path against a synthetic local server.
+    PublicPackConnection(URL url, Proxy proxy, CloseableHttpClient client) throws IOException {
         super(url);
         if (proxy.type() != Proxy.Type.DIRECT) throw new IOException("Public pack checks require a direct connection");
         AssetNetworkPolicy.resourcePack(AssetNetworkPolicy.toUri(url));
+        this.client = java.util.Objects.requireNonNull(client);
     }
 
     @Override
@@ -60,15 +67,18 @@ public final class PublicPackConnection extends HttpURLConnection {
         URI uri = AssetNetworkPolicy.toUri(url);
         URI initial = uri;
         Map<String, List<String>> headers = getRequestProperties();
+        boolean protectIdentity = PackRequestPrivacy.enabled();
 
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             AssetNetworkPolicy.resourcePack(uri);
             HttpGet request = new HttpGet(uri);
             if (uri.getHost().equalsIgnoreCase(initial.getHost()) && uri.getScheme().equalsIgnoreCase(initial.getScheme())
                 && uri.getPort() == initial.getPort()) {
-                headers.forEach((name, values) -> values.forEach(value -> request.addHeader(name, value)));
+                headers.forEach((name, values) -> {
+                    if (PackRequestPrivacy.mayForward(name, protectIdentity)) values.forEach(value -> request.addHeader(name, value));
+                });
             }
-            ClassicHttpResponse response = CLIENT.executeOpen(null, request, null);
+            ClassicHttpResponse response = client.executeOpen(null, request, null);
             boolean handedOff = false;
             try {
                 int status = response.getCode();

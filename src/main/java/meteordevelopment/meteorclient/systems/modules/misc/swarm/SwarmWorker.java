@@ -7,15 +7,20 @@ package meteordevelopment.meteorclient.systems.modules.misc.swarm;
 
 import meteordevelopment.meteorclient.commands.Commands;
 import meteordevelopment.meteorclient.pathing.PathManagers;
+import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.ChatUtils;
 import net.minecraft.world.level.block.Block;
 
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.Socket;
+import java.util.concurrent.ArrayBlockingQueue;
+
+import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class SwarmWorker extends Thread {
     private Socket socket;
+    private final ArrayBlockingQueue<String> commands = new ArrayBlockingQueue<>(32);
     public Block target;
 
     public SwarmWorker(String ip, int port) {
@@ -34,34 +39,28 @@ public class SwarmWorker extends Thread {
     public void run() {
         ChatUtils.infoPrefix("Swarm", "Connected to Swarm host on at %s on port %s.", getIp(socket.getInetAddress().getHostAddress()), socket.getPort());
 
-        try {
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-
-
+        try (DataInputStream in = new DataInputStream(socket.getInputStream())) {
             while (!isInterrupted()) {
-                String read = in.readUTF();
-
-                if (read.startsWith("swarm")) {
-                    ChatUtils.infoPrefix("Swarm", "Received command: (highlight)%s", read);
-
-                    try {
-                        Commands.dispatch(read);
-                    } catch (Exception e) {
-                        ChatUtils.error("Error fetching command.");
-                        e.printStackTrace();
-                    }
-                }
+                String command = in.readUTF();
+                if (SwarmCommandPolicy.allowsRemote(command)) commands.offer(command);
             }
-
-            in.close();
         } catch (IOException e) {
-            ChatUtils.errorPrefix("Swarm", "Error in connection to host.");
-            e.printStackTrace();
-            disconnect();
+            if (!isInterrupted()) {
+                interrupt();
+                commands.clear();
+                mc.execute(() -> {
+                    if (Modules.get().get(Swarm.class).worker == this) disconnect();
+                });
+            }
         }
     }
 
     public void disconnect() {
+        interrupt();
+        commands.clear();
+        target = null;
+        if (socket == null) return;
+
         try {
             socket.close();
         } catch (IOException e) {
@@ -71,11 +70,19 @@ public class SwarmWorker extends Thread {
         PathManagers.get().stop();
 
         ChatUtils.infoPrefix("Swarm", "Disconnected from host.");
-
-        interrupt();
     }
 
     public void tick() {
+        if (isInterrupted()) return;
+        String command = commands.poll();
+        if (command != null) {
+            try {
+                Commands.dispatch(command);
+            } catch (Exception _) {
+                // An invalid worker command must not interrupt the game tick.
+            }
+        }
+
         if (target == null) return;
 
         PathManagers.get().stop();

@@ -26,7 +26,7 @@ public class ProfileArgumentType implements ArgumentType<String> {
     private static final ProfileArgumentType INSTANCE = new ProfileArgumentType();
     private static final DynamicCommandExceptionType NO_SUCH_PROFILE = new DynamicCommandExceptionType(name -> Component.literal("Profile with name " + name + " doesn't exist."));
 
-    private static final Collection<String> EXAMPLES = List.of("pvp.meteorclient.com", "anarchy");
+    private static final Collection<String> EXAMPLES = List.of("pvp.example.org", "anarchy");
 
     public static ProfileArgumentType create() {
         return INSTANCE;

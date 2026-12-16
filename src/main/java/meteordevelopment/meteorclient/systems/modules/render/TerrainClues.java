@@ -36,6 +36,9 @@ public class TerrainClues extends Module {
         .description("Vertical search radius in blocks.").defaultValue(8).min(1).sliderMax(64).build());
     private final Setting<Boolean> holes = toggle("one-block-holes", "Mark air spaces with a solid floor and four solid sides.", true);
     private final Setting<Boolean> covered = toggle("covered-holes", "Mark enclosed one-block air spaces.", true);
+    private final Setting<HoleStyle> holeStyle = general.add(new EnumSetting.Builder<HoleStyle>().name("hole-marker-style")
+        .description("Use compact markers or full block outlines for holes.").defaultValue(HoleStyle.Compact)
+        .visible(() -> holes.get() || covered.get()).build());
     private final Setting<Boolean> stairs = toggle("possible-stairs", "Mark possible one-block steps. Natural terrain may match.", false);
     private final Setting<Boolean> light = toggle("light-sources", "Mark emitting blocks with colors based on emission.", false);
     private final Setting<Boolean> kelp = toggle("dense-kelp-chunks", "Outline chunks with many kelp blocks in the scanned area; this does not prove activity.", false);
@@ -56,6 +59,7 @@ public class TerrainClues extends Module {
     private final List<Marker> markers = new ArrayList<>();
     private final Map<ChunkPos, Integer> kelpCounts = new HashMap<>();
     private enum Kind { OPEN, COVERED, STAIR, LIGHT }
+    public enum HoleStyle { Compact, FullBox }
     private record Marker(BlockPos pos, Kind kind, int emission) {}
 
     public TerrainClues() { super(Categories.Render, "terrain-clues", "Highlights possible holes, steps, lights and dense kelp in nearby loaded terrain."); }
@@ -116,7 +120,14 @@ public class TerrainClues extends Module {
         if (mc.level == null || mc.player == null) return;
         for (Marker marker : markers) {
             SettingColor c = switch (marker.kind) { case OPEN -> color.get(); case COVERED -> coveredColor.get(); case STAIR -> stairColor.get(); case LIGHT -> marker.emission >= 10 ? highLight : lowLight; };
-            event.renderer.box(marker.pos, c, c, ShapeMode.Lines, 0);
+            if ((marker.kind == Kind.OPEN || marker.kind == Kind.COVERED) && holeStyle.get() == HoleStyle.Compact) {
+                double x = marker.pos.getX(), y = marker.pos.getY(), z = marker.pos.getZ();
+                event.renderer.box(x + 0.3, y + 0.04, z + 0.3, x + 0.7, y + 0.20, z + 0.7, c, c, ShapeMode.Lines, 0);
+                if (marker.kind == Kind.COVERED) {
+                    event.renderer.line(x + 0.3, y + 0.20, z + 0.3, x + 0.7, y + 0.20, z + 0.7, c);
+                    event.renderer.line(x + 0.7, y + 0.20, z + 0.3, x + 0.3, y + 0.20, z + 0.7, c);
+                }
+            } else event.renderer.box(marker.pos, c, c, ShapeMode.Lines, 0);
         }
         if (kelp.get()) for (Map.Entry<ChunkPos, Integer> entry : kelpCounts.entrySet()) {
             if (entry.getValue() < kelpThreshold.get()) continue;
@@ -132,15 +143,23 @@ public class TerrainClues extends Module {
         if (!legend.get() || mc.level == null || event.screenWidth < 160 || event.screenHeight < 80) return;
         List<String> lines = new ArrayList<>();
         List<SettingColor> colors = new ArrayList<>();
-        if (holes.get()) { lines.add("Open hole"); colors.add(color.get()); }
-        if (covered.get()) { lines.add("Covered hole"); colors.add(coveredColor.get()); }
-        if (stairs.get()) { lines.add("Possible step"); colors.add(stairColor.get()); }
-        if (light.get()) { lines.add("Low light source"); colors.add(lowLight); lines.add("High light source"); colors.add(highLight); }
+        if (holes.get()) { lines.add("Open"); colors.add(color.get()); }
+        if (covered.get()) { lines.add("Covered"); colors.add(coveredColor.get()); }
+        if (stairs.get()) { lines.add("Steps"); colors.add(stairColor.get()); }
+        if (light.get()) { lines.add("Dim light"); colors.add(lowLight); lines.add("Bright light"); colors.add(highLight); }
         if (kelp.get()) { lines.add("Dense kelp"); colors.add(kelpColor.get()); }
         if (lines.isEmpty()) return;
-        int height = lines.size() * (mc.font.lineHeight + 2) + 6;
+        int width = 0;
+        for (String line : lines) width = Math.max(width, mc.font.width(line));
+        int rowHeight = mc.font.lineHeight + 1;
+        int height = lines.size() * rowHeight + 5;
+        int left = Math.max(4, event.screenWidth - width - 20);
         int top = Math.max(4, event.screenHeight - height - 52);
-        event.graphics.fill(4, top, 118, top + height, 0xC0181B21);
-        for (int i = 0; i < lines.size(); i++) event.graphics.text(mc.font, lines.get(i), 8, top + 3 + i * (mc.font.lineHeight + 2), colors.get(i).getPacked());
+        event.graphics.fill(left, top, left + width + 16, top + height, 0xA0181B21);
+        for (int i = 0; i < lines.size(); i++) {
+            int y = top + 3 + i * rowHeight;
+            event.graphics.fill(left + 4, y + 2, left + 8, y + 6, colors.get(i).getPacked());
+            event.graphics.text(mc.font, lines.get(i), left + 12, y, 0xFFF0F2F5);
+        }
     }
 }

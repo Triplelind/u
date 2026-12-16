@@ -211,7 +211,7 @@ public class StashFinder extends Module {
     private boolean disconnecting;
 
     public StashFinder() {
-        super(Categories.World, "stash-finder", "Searches loaded chunks for storage blocks. Saves to <your minecraft folder>/meteor-client");
+        super(Categories.World, "stash-finder", "Searches loaded chunks for storage blocks. Saves results in the client data folder.");
     }
 
     @Override

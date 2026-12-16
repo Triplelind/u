@@ -20,21 +20,23 @@ import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class TitleScreenCredits {
     private static final List<Credit> credits = new ArrayList<>();
+    private static boolean initialized;
 
     private TitleScreenCredits() {
     }
 
     private static void init() {
-        // Add addons
-        for (MeteorAddon addon : AddonManager.ADDONS) add(addon);
+        // Show credits for separately installed addons, not the client itself.
+        for (MeteorAddon addon : AddonManager.ADDONS) {
+            if (addon != MeteorClient.ADDON) add(addon);
+        }
 
-        // Sort by width (Meteor always first)
-        credits.sort(Comparator.comparingInt(value -> value.addon == MeteorClient.ADDON ? Integer.MIN_VALUE : -mc.font.width(value.text)));
-
+        credits.sort(Comparator.comparingInt(value -> -mc.font.width(value.text)));
+        initialized = true;
     }
 
     private static void add(MeteorAddon addon) {
-        Credit credit = new Credit(addon);
+        Credit credit = new Credit();
 
         credit.text.append(Component.literal(addon.name).withStyle(style -> style.withColor(addon.color.getPacked())));
         credit.text.append(Component.literal(" by ").withStyle(ChatFormatting.GRAY));
@@ -51,7 +53,7 @@ public class TitleScreenCredits {
     }
 
     public static void render(GuiGraphicsExtractor graphics) {
-        if (credits.isEmpty()) init();
+        if (!initialized) init();
 
         int y = 3;
         for (Credit credit : credits) {
@@ -66,12 +68,7 @@ public class TitleScreenCredits {
     }
 
     private static class Credit {
-        public final MeteorAddon addon;
         public final MutableComponent text = Component.empty();
-
-        public Credit(MeteorAddon addon) {
-            this.addon = addon;
-        }
     }
 
 }

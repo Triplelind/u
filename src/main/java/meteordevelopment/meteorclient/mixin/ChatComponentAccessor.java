@@ -19,4 +19,7 @@ public interface ChatComponentAccessor {
 
     @Accessor("allMessages")
     List<GuiMessage> meteor$getAllMessages();
+
+    @Accessor("chatScrollbarPos")
+    int meteor$getChatScrollbarPos();
 }

@@ -18,6 +18,7 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.Color;
@@ -34,6 +35,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.block.entity.vault.VaultBlockEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
@@ -45,15 +47,19 @@ import org.joml.Vector3d;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Incrementally indexes evidence in loaded chunks; none of the clues prove who made a structure. */
 public class ChunkInsights extends Module {
+    private static final Map<Block, Boolean> STORAGE_TYPES = new IdentityHashMap<>();
+    private final ChunkCircleGeometry circleGeometry = new ChunkCircleGeometry();
     private final SettingGroup general = settings.getDefaultGroup();
     private final SettingGroup display = settings.createGroup("Display");
     private final SettingGroup colors = settings.createGroup("Colors");
@@ -73,6 +79,9 @@ public class ChunkInsights extends Module {
     private final Setting<Boolean> mobs = general.add(new BoolSetting.Builder()
         .name("tracked-mobs").description("Outline currently tracked mobs in activity view.")
         .defaultValue(true).visible(() -> view.get() == View.Activity).build());
+    private final Setting<Boolean> deepTunnels = general.add(new BoolSetting.Builder()
+        .name("deepslate-tunnels").description("Look for narrow passages in received deepslate. Natural caves can match.")
+        .defaultValue(true).onChanged(_ -> rescanAll()).build());
     private final Setting<Detail> detail = display.add(new EnumSetting.Builder<Detail>()
         .name("display-detail").description("Summary explains findings in plain language. Expert adds scan counts, coordinates and evidence counts.")
         .defaultValue(Detail.Summary).build());
@@ -82,6 +91,12 @@ public class ChunkInsights extends Module {
     private final Setting<Boolean> labels = display.add(new BoolSetting.Builder()
         .name("clue-labels").description("Labels each detected pattern or point of interest once per chunk.")
         .defaultValue(true).build());
+    private final Setting<Boolean> declutterLabels = display.add(new BoolSetting.Builder()
+        .name("declutter-labels").description("Keep labels near their markers and hide overlapping labels. Markers remain visible.")
+        .defaultValue(true).visible(labels::get).build());
+    private final Setting<Boolean> avoidHudLabels = display.add(new BoolSetting.Builder()
+        .name("labels-avoid-hud").description("Keeps decluttered labels out of visible chat and notifications.")
+        .defaultValue(true).visible(() -> labels.get() && declutterLabels.get()).build());
     private final Setting<Boolean> vaultPreview = display.add(new BoolSetting.Builder()
         .name("vault-preview").description("In expert labels, show the displayed vault item when received. This is a preview, not a guaranteed reward.")
         .defaultValue(true).visible(() -> detail.get() == Detail.Expert && labels.get()).build());
@@ -164,16 +179,33 @@ public class ChunkInsights extends Module {
     @EventHandler
     private void onChunk(ChunkDataEvent event) {
         checkLevel();
-        if (level != null) schedule(event.chunk());
+        if (level == null) return;
+        schedule(event.chunk());
+        if (deepTunnels.get()) scheduleNeighbors(event.chunk().getPos(), -1, 1, -1, 1);
     }
 
     @EventHandler
     private void onBlock(BlockUpdateEvent event) {
-        if (mc.level == null || event.oldState == event.newState) return;
+        if (mc.level == null || event.oldState == null || event.oldState == event.newState) return;
         checkLevel();
         ChunkPos pos = new ChunkPos(event.pos.getX() >> 4, event.pos.getZ() >> 4);
         LevelChunk chunk = loaded(pos);
         if (chunk != null) schedule(chunk);
+        if (deepTunnels.get() && event.pos.getY() <= 1) {
+            int x = event.pos.getX() & 15, z = event.pos.getZ() & 15, reach = DeepTunnelDetector.NEIGHBOR_REACH;
+            scheduleNeighbors(pos, x < reach ? -1 : 0, x >= 16 - reach ? 1 : 0,
+                z < reach ? -1 : 0, z >= 16 - reach ? 1 : 0);
+        }
+    }
+
+    private void scheduleNeighbors(ChunkPos pos, int minX, int maxX, int minZ, int maxZ) {
+        for (int dx = minX; dx <= maxX; dx++) {
+            for (int dz = minZ; dz <= maxZ; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                LevelChunk neighbor = loaded(new ChunkPos(pos.x() + dx, pos.z() + dz));
+                if (neighbor != null) schedule(neighbor);
+            }
+        }
     }
 
     private LevelChunk loaded(ChunkPos pos) {
@@ -206,12 +238,27 @@ public class ChunkInsights extends Module {
         if (level == null) return;
         if (seed) {
             seed = false;
-            for (ChunkAccess chunk : Utils.chunks()) if (chunk instanceof LevelChunk loaded) schedule(loaded);
+            List<LevelChunk> chunks = new ArrayList<>();
+            for (ChunkAccess chunk : Utils.chunks()) if (chunk instanceof LevelChunk loaded) chunks.add(loaded);
+            if (mc.player != null) {
+                double playerX = mc.player.getX(), playerZ = mc.player.getZ();
+                chunks.sort(Comparator.comparingDouble(chunk -> {
+                    double dx = chunk.getPos().getMiddleBlockX() - playerX, dz = chunk.getPos().getMiddleBlockZ() - playerZ;
+                    return dx * dx + dz * dz;
+                }));
+            }
+            for (LevelChunk chunk : chunks) schedule(chunk);
         }
         if (++cleanupTicks >= 20) {
             cleanupTicks = 0;
-            work.entrySet().removeIf(e -> loaded(e.getKey()) != e.getValue().chunk);
-            results.keySet().removeIf(pos -> !work.containsKey(pos));
+            List<ChunkPos> unloaded = new ArrayList<>();
+            work.entrySet().removeIf(entry -> {
+                if (loaded(entry.getKey()) == entry.getValue().chunk) return false;
+                unloaded.add(entry.getKey());
+                return true;
+            });
+            for (ChunkPos pos : unloaded) results.remove(pos);
+            if (deepTunnels.get()) for (ChunkPos pos : unloaded) scheduleNeighbors(pos, -1, 1, -1, 1);
             queue.removeIf(entry -> work.get(entry.chunk.getPos()) != entry);
         }
         int remaining = budget.get();
@@ -234,7 +281,7 @@ public class ChunkInsights extends Module {
         }
     }
 
-    private enum Kind { BUILD, LIGHT, WATER, TUNNEL, COVERED, SHAFT, SPAWNER, SPIDER, TRIAL_SPAWNER, VAULT, GEODE, DEBRIS, STORAGE }
+    enum Kind { BUILD, LIGHT, WATER, TUNNEL, DEEP_TUNNEL, COVERED, SHAFT, SPAWNER, SPIDER, TRIAL_SPAWNER, VAULT, GEODE, DEBRIS, STORAGE }
     private record Marker(BlockPos pos, Kind kind) {}
 
     private static final class Result {
@@ -248,18 +295,19 @@ public class ChunkInsights extends Module {
         }
     }
 
-    private final class Work {
+    private final class Work implements DeepTunnelDetector.Blocks {
         final LevelChunk chunk;
         boolean queued, dirty;
-        int section, offset, limit, built, lights, cobble, tunnels, covered, shafts, storage, poi, amethyst;
+        int section, offset, limit, built, lights, cobble, tunnels, deepTunnelCount, covered, shafts, storage, poi, amethyst;
         BlockPos geode;
         List<Marker> markers;
         EnumMap<Kind, Integer> counts;
         final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        final BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
 
         Work(LevelChunk chunk) { this.chunk = chunk; }
         void begin(int limit) {
-            section = offset = built = lights = cobble = tunnels = covered = shafts = storage = poi = amethyst = 0;
+            section = offset = built = lights = cobble = tunnels = deepTunnelCount = covered = shafts = storage = poi = amethyst = 0;
             geode = null; this.limit = limit; markers = new ArrayList<>(); counts = new EnumMap<>(Kind.class);
         }
         boolean done() { return section >= chunk.getSections().length; }
@@ -268,7 +316,8 @@ public class ChunkInsights extends Module {
             LevelChunkSection[] sections = chunk.getSections();
             while (used < budget && section < sections.length) {
                 LevelChunkSection part = sections[section];
-                if (offset == 0 && (part.hasOnlyAir() || !part.maybeHas(ChunkInsights::interesting))) {
+                boolean scanDeepAir = deepTunnels.get() && (chunk.getSectionYFromSectionIndex(section) << 4) < 0;
+                if (offset == 0 && (part.hasOnlyAir() || !part.maybeHas(state -> interesting(state) || scanDeepAir && state.isAir()))) {
                     section++; used++; continue;
                 }
                 int localX = offset & 15, localZ = (offset >> 4) & 15, localY = offset >> 8;
@@ -288,6 +337,13 @@ public class ChunkInsights extends Module {
         }
         void inspect(BlockState state, int localX, int localZ) {
             Block block = state.getBlock();
+            if (deepTunnels.get() && state.isAir() && cursor.getY() < 0 && cursor.getY() > level.getMinY()
+                && cursor.getY() + 2 <= level.getMaxY()
+                && DeepTunnelDetector.startsAt(this, cursor.getX(), cursor.getY(), cursor.getZ(),
+                    chunk.getPos().getMinBlockX(), chunk.getPos().getMinBlockX() + 15,
+                    chunk.getPos().getMinBlockZ(), chunk.getPos().getMinBlockZ() + 15)) {
+                deepTunnelCount++; add(Kind.DEEP_TUNNEL);
+            }
             if (isStorage(block)) { storage++; add(Kind.STORAGE); }
             if (isLight(block)) { lights++; add(Kind.LIGHT); }
             if (isCrafted(block)) { built++; add(Kind.BUILD); }
@@ -322,16 +378,39 @@ public class ChunkInsights extends Module {
                 }
             }
         }
-        boolean air(int x, int y, int z) { return chunk.getBlockState(new BlockPos(x, y, z)).isAir(); }
-        boolean solid(int x, int y, int z) {
-            BlockState state = chunk.getBlockState(new BlockPos(x, y, z));
+        private BlockState probeState(int x, int y, int z) {
+            int cx = x >> 4, cz = z >> 4;
+            LevelChunk source = cx == chunk.getPos().x() && cz == chunk.getPos().z() ? chunk : loaded(new ChunkPos(cx, cz));
+            return source == null ? null : source.getBlockState(probe.set(x, y, z));
+        }
+        public boolean air(int x, int y, int z) {
+            BlockState state = probeState(x, y, z);
+            return state != null && state.isAir();
+        }
+        public boolean solid(int x, int y, int z) {
+            BlockState state = chunk.getBlockState(probe.set(x, y, z));
             return !state.isAir() && state.getFluidState().isEmpty();
+        }
+        public boolean solidWall(int x, int y, int z) {
+            BlockState state = probeState(x, y, z);
+            return state != null && state.isSolid();
+        }
+        public boolean deepFloor(int x, int y, int z) {
+            BlockState floor = probeState(x, y, z);
+            return floor != null && (floor.is(Blocks.DEEPSLATE) || floor.is(Blocks.COBBLED_DEEPSLATE));
         }
         Result finish() {
             if (amethyst >= 20 && geode != null) { markers.add(new Marker(geode, Kind.GEODE)); counts.put(Kind.GEODE, 1); poi++; }
-            int score = storage * 5 + built * 3 + lights * 2 + Math.min(cobble / 4, 4) + tunnels * 2 + covered + shafts * 2;
+            int score = scoreEvidence(storage, built, lights, cobble, tunnels, deepTunnelCount, covered, shafts);
             return new Result(chunk.getPos(), List.copyOf(markers), score, storage, poi, counts);
         }
+    }
+
+    static int scoreEvidence(int storage, int built, int lights, int cobble, int tunnels, int deepTunnels, int covered, int shafts) {
+        // Repeated cave patterns are less informative than actual storage or workstations.
+        return storage * 5 + built * 3 + lights * 2 + Math.min(cobble / 4, 4)
+            + Math.min(tunnels * 2, 4) + Math.min(deepTunnels * 3, 6)
+            + Math.min(covered, 2) + Math.min(shafts * 2, 2);
     }
 
     private static boolean interesting(BlockState state) {
@@ -339,16 +418,28 @@ public class ChunkInsights extends Module {
         return isStorage(b) || isLight(b) || isCrafted(b) || b == Blocks.COBBLESTONE || b == Blocks.MOSSY_COBBLESTONE || b == Blocks.WATER
             || b == Blocks.SPAWNER || b == Blocks.TRIAL_SPAWNER || b == Blocks.VAULT || b == Blocks.ANCIENT_DEBRIS || b == Blocks.AMETHYST_BLOCK || b == Blocks.BUDDING_AMETHYST;
     }
-    private static boolean isStorage(Block b) { return b == Blocks.CHEST || b == Blocks.TRAPPED_CHEST || b == Blocks.BARREL || b == Blocks.ENDER_CHEST || b instanceof ShulkerBoxBlock; }
+    static boolean isStorage(Block b) {
+        return STORAGE_TYPES.computeIfAbsent(b, block -> {
+            BlockState state = block.defaultBlockState();
+            if (!state.hasBlockEntity()) return false;
+            return block == Blocks.ENDER_CHEST || block instanceof ShulkerBoxBlock || BlockEntityTypes.CHEST.isValid(state)
+                || BlockEntityTypes.TRAPPED_CHEST.isValid(state) || BlockEntityTypes.BARREL.isValid(state)
+                || BlockEntityTypes.HOPPER.isValid(state) || BlockEntityTypes.DROPPER.isValid(state)
+                || BlockEntityTypes.DISPENSER.isValid(state) || BlockEntityTypes.CRAFTER.isValid(state);
+        });
+    }
     private static boolean isLight(Block b) { return b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH || b == Blocks.GLOWSTONE || b == Blocks.SEA_LANTERN || b == Blocks.REDSTONE_LAMP; }
-    private static boolean isCrafted(Block b) { return b == Blocks.CRAFTING_TABLE || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER || b == Blocks.ANVIL || b == Blocks.CHIPPED_ANVIL || b == Blocks.DAMAGED_ANVIL || b == Blocks.ENCHANTING_TABLE; }
+    private static boolean isCrafted(Block b) { return b == Blocks.CRAFTING_TABLE || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER || b == Blocks.ANVIL || b == Blocks.CHIPPED_ANVIL || b == Blocks.DAMAGED_ANVIL || b == Blocks.ENCHANTING_TABLE || b == Blocks.CARTOGRAPHY_TABLE || b == Blocks.FLETCHING_TABLE || b == Blocks.SMITHING_TABLE || b == Blocks.BREWING_STAND || b == Blocks.LECTERN; }
 
     private boolean matches(Result result) {
         return switch (view.get()) { case Activity -> result.score >= minimumScore.get(); case Underground -> result.poi > 0; case Storage -> result.storage > 0; };
     }
     private boolean matches(Kind kind) {
-        return switch (view.get()) {
-            case Activity -> switch (kind) { case BUILD, LIGHT, WATER, TUNNEL, COVERED, SHAFT -> true; default -> false; };
+        return matches(view.get(), kind);
+    }
+    static boolean matches(View view, Kind kind) {
+        return switch (view) {
+            case Activity -> switch (kind) { case BUILD, LIGHT, WATER, TUNNEL, DEEP_TUNNEL, COVERED, SHAFT, STORAGE -> true; default -> false; };
             case Underground -> kind == Kind.SPAWNER || kind == Kind.SPIDER || kind == Kind.TRIAL_SPAWNER || kind == Kind.VAULT || kind == Kind.GEODE || kind == Kind.DEBRIS;
             case Storage -> kind == Kind.STORAGE;
         };
@@ -372,6 +463,9 @@ public class ChunkInsights extends Module {
     @EventHandler
     private void onRender3D(Render3DEvent event) {
         if (mc.level == null || mc.player == null || level != mc.level) return;
+        boolean drawCircles = circles.get();
+        int circleSegments = segments.get();
+        if (drawCircles) circleGeometry.update(radius.get(), circleSegments);
         for (Result result : results.values()) {
             if (!matches(result)) continue;
             double x = result.pos.getMinBlockX(), z = result.pos.getMinBlockZ(), y = y();
@@ -380,10 +474,9 @@ public class ChunkInsights extends Module {
                 event.renderer.line(x, y, z, x + 16, y, z, line); event.renderer.line(x + 16, y, z, x + 16, y, z + 16, line);
                 event.renderer.line(x + 16, y, z + 16, x, y, z + 16, line); event.renderer.line(x, y, z + 16, x, y, z, line);
             }
-            if (circles.get()) {
-                for (int i = 0; i < segments.get(); i++) {
-                    double a = i * Math.PI * 2 / segments.get(), b = (i + 1) * Math.PI * 2 / segments.get();
-                    event.renderer.line(x + 8 + Math.cos(a) * radius.get(), y, z + 8 + Math.sin(a) * radius.get(), x + 8 + Math.cos(b) * radius.get(), y, z + 8 + Math.sin(b) * radius.get(), line);
+            if (drawCircles) {
+                for (int i = 0; i < circleSegments; i++) {
+                    event.renderer.line(x + 8 + circleGeometry.x(i), y, z + 8 + circleGeometry.z(i), x + 8 + circleGeometry.x(i + 1), y, z + 8 + circleGeometry.z(i + 1), line);
                 }
             }
             for (Marker marker : result.markers) if (matches(marker.kind)) {
@@ -422,47 +515,60 @@ public class ChunkInsights extends Module {
     private void onRender2D(Render2DEvent event) {
         if (mc.player == null || level != mc.level) return;
         labelLayout.clear();
-        if (labels.get()) for (Result result : results.values()) {
-            if (!matches(result)) continue;
-            if (view.get() == View.Activity) drawLabel(event, detail.get() == Detail.Expert ? "Clue score " + result.score : "Possible activity", result.pos.getMiddleBlockX(), y() + 0.5, result.pos.getMiddleBlockZ(), chunkColor.get());
-            java.util.EnumSet<Kind> shown = java.util.EnumSet.noneOf(Kind.class);
-            HashSet<String> trialLabels = null;
-            for (Marker marker : result.markers) {
-                if (!matches(marker.kind)) continue;
-                if (trialMarker(marker)) {
-                    BlockState state = trialState(result, marker);
-                    if (state == null) continue;
-                    String label = TrialChamberInfo.label(state, detail.get() == Detail.Expert);
-                    String labelKey = TrialChamberInfo.label(state, detail.get() == Detail.Expert && allTrialStates.get());
-                    if (label != null && marker.kind == Kind.VAULT && detail.get() == Detail.Expert && vaultPreview.get()) {
-                        LevelChunk chunk = loaded(result.pos);
-                        if (chunk != null && chunk.getBlockEntity(marker.pos) instanceof VaultBlockEntity vault) {
-                            ItemStack item = vault.getSharedData().getDisplayItem();
-                            if (!item.isEmpty()) label = TrialChamberInfo.withPreview(label, item.getHoverName().getString(), item.getCount());
+        if (labels.get() && declutterLabels.get() && avoidHudLabels.get()) WorldMarkerHudSpace.reserve(labelLayout, event.graphics);
+        boolean reserveSummary = labels.get() && declutterLabels.get() && packetCounter.get();
+        if (reserveSummary) drawSummary(event);
+        if (labels.get()) {
+            List<Result> labelResults = new ArrayList<>();
+            for (Result result : results.values()) if (matches(result)) labelResults.add(result);
+            if (declutterLabels.get()) {
+                double playerX = mc.player.getX(), playerZ = mc.player.getZ();
+                labelResults.sort(Comparator.comparingDouble(result -> {
+                    double dx = result.pos.getMiddleBlockX() - playerX, dz = result.pos.getMiddleBlockZ() - playerZ;
+                    return dx * dx + dz * dz;
+                }));
+            }
+            for (Result result : labelResults) {
+                if (view.get() == View.Activity) drawLabel(event, detail.get() == Detail.Expert ? "Clue score " + result.score : "Possible activity", result.pos.getMiddleBlockX(), y() + 0.5, result.pos.getMiddleBlockZ(), chunkColor.get());
+                java.util.EnumSet<Kind> shown = java.util.EnumSet.noneOf(Kind.class);
+                HashSet<String> trialLabels = null;
+                for (Marker marker : result.markers) {
+                    if (!matches(marker.kind)) continue;
+                    if (trialMarker(marker)) {
+                        BlockState state = trialState(result, marker);
+                        if (state == null) continue;
+                        String label = TrialChamberInfo.label(state, detail.get() == Detail.Expert);
+                        String labelKey = TrialChamberInfo.label(state, detail.get() == Detail.Expert && allTrialStates.get());
+                        if (label != null && marker.kind == Kind.VAULT && detail.get() == Detail.Expert && vaultPreview.get()) {
+                            LevelChunk chunk = loaded(result.pos);
+                            if (chunk != null && chunk.getBlockEntity(marker.pos) instanceof VaultBlockEntity vault) {
+                                ItemStack item = vault.getSharedData().getDisplayItem();
+                                if (!item.isEmpty()) label = TrialChamberInfo.withPreview(label, item.getHoverName().getString(), item.getCount());
+                            }
                         }
+                        if (label != null) {
+                            if (trialLabels == null) trialLabels = new HashSet<>();
+                            if (trialLabels.add(labelKey)) drawLabel(event, label, marker.pos.getX() + 0.5, marker.pos.getY() + 1, marker.pos.getZ() + 0.5, color(marker.kind));
+                        }
+                        continue;
                     }
-                    if (label != null) {
-                        if (trialLabels == null) trialLabels = new HashSet<>();
-                        if (trialLabels.add(labelKey)) drawLabel(event, label, marker.pos.getX() + 0.5, marker.pos.getY() + 1, marker.pos.getZ() + 0.5, color(marker.kind));
-                    }
-                    continue;
+                    if (!shown.add(marker.kind)) continue;
+                    String label = switch (marker.kind) {
+                        case TUNNEL -> "Possible tunnel";
+                        case DEEP_TUNNEL -> "Possible deepslate tunnel";
+                        case COVERED -> "Possible covered path";
+                        case SHAFT -> "Possible shaft";
+                        case SPIDER -> "Spider spawner";
+                        case SPAWNER -> "Spawner (type unknown)";
+                        case GEODE -> "Possible geode";
+                        case DEBRIS -> "Ancient debris";
+                        default -> null;
+                    };
+                    if (label != null) drawLabel(event, label, marker.pos.getX() + 0.5, marker.pos.getY() + 1, marker.pos.getZ() + 0.5, color(marker.kind));
                 }
-                if (!shown.add(marker.kind)) continue;
-                String label = switch (marker.kind) {
-                    case TUNNEL -> "Possible tunnel";
-                    case COVERED -> "Possible covered path";
-                    case SHAFT -> "Possible shaft";
-                    case SPIDER -> "Spider spawner";
-                    case SPAWNER -> "Spawner (type unknown)";
-                    case GEODE -> "Possible geode";
-                    case DEBRIS -> "Ancient debris";
-                    default -> null;
-                };
-                if (label != null) drawLabel(event, label, marker.pos.getX() + 0.5, marker.pos.getY() + 1, marker.pos.getZ() + 0.5, color(marker.kind));
             }
         }
-        if (!packetCounter.get()) return;
-        drawSummary(event);
+        if (packetCounter.get() && !reserveSummary) drawSummary(event);
     }
 
     private void drawSummary(Render2DEvent event) {
@@ -526,6 +632,10 @@ public class ChunkInsights extends Module {
             width = Math.max(width, mc.font.width(line));
         }
         event.graphics.fill(4, 4, 12 + width, 12 + visibleLines * lineHeight, 0xD0181B21);
+        if (labels.get() && declutterLabels.get()) {
+            double scale = mc.getWindow().getGuiScale();
+            labelLayout.reserve(4 * scale, 4 * scale, (width + 8) * scale, (8 + visibleLines * lineHeight) * scale);
+        }
         for (int i = 0; i < visibleLines; i++) {
             event.graphics.text(mc.font, lines.get(i), 8, 8 + i * lineHeight,
                 i == 0 ? chunkColor.get().getPacked() : 0xFFF0F2F5);
@@ -549,6 +659,7 @@ public class ChunkInsights extends Module {
             case LIGHT -> "Light sources";
             case WATER -> "Water sources";
             case TUNNEL -> "Possible tunnel clues";
+            case DEEP_TUNNEL -> "Possible deepslate tunnels";
             case COVERED -> "Possible covered path clues";
             case SHAFT -> "Possible shaft clues";
             case SPAWNER -> "Other spawners";
@@ -563,7 +674,8 @@ public class ChunkInsights extends Module {
 
     private void drawLabel(Render2DEvent event, String label, double x, double y, double z, Color color) {
         labelPos.set(x, y, z);
-        WorldMarkerLabel.draw(event.graphics, labelPos, label, color, labelLayout);
+        if (declutterLabels.get()) WorldMarkerLabel.drawCondensed(event.graphics, labelPos, label, color, labelLayout);
+        else WorldMarkerLabel.draw(event.graphics, labelPos, label, color, labelLayout);
     }
 
     @Override
