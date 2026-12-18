@@ -278,7 +278,7 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
         if (level == null || level != minecraft.level) return;
         StorageESP storage = Modules.get().get(StorageESP.class);
         ChunkInsights insights = Modules.get().get(ChunkInsights.class);
-        if ((storage == null || !storage.wantsStorageSightings()) && (insights == null || !insights.wantsBaseLeadOverlay())) return;
+        if ((storage == null || !storage.wantsChunkUnloadEvents()) && (insights == null || !insights.isActive())) return;
         var pos = packet.pos();
         LevelChunk chunk = level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false);
         if (chunk != null) MeteorClient.EVENT_BUS.post(new ChunkUnloadingEvent(chunk));

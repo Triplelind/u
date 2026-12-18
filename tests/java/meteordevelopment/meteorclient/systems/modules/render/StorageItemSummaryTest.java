@@ -23,6 +23,8 @@ public final class StorageItemSummaryTest {
         ItemStack extra = named("Extra", 3);
         check(StorageItemSummary.shelf(List.of(ItemStack.EMPTY, diamond, book, gold))
             .equals("Received: Diamond ×12, Book and quill, Gold ×4"), "shelf shows tracked items and counts");
+        check(StorageItemSummary.items(List.of(ItemStack.EMPTY, diamond)).equals("Received: Diamond ×12"),
+            "campfire items use the same bounded summary");
         check(StorageItemSummary.shelf(List.of(ItemStack.EMPTY)) == null, "empty shelf is not described as confirmed empty");
         ItemStack shulker = new ItemStack(Items.SHULKER_BOX);
         check(StorageItemSummary.container(shulker) == null, "missing component is unknown");

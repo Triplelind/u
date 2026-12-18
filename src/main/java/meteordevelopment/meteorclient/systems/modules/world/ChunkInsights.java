@@ -35,6 +35,7 @@ import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
+import meteordevelopment.meteorclient.utils.world.StorageBlocks;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
@@ -48,9 +49,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
-import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.block.entity.vault.VaultBlockEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
@@ -75,7 +74,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Incrementally indexes evidence in loaded chunks; none of the clues prove who made a structure. */
 public class ChunkInsights extends Module {
-    private static final Map<Block, Boolean> STORAGE_TYPES = new IdentityHashMap<>();
     private static final Map<Block, Boolean> BUILDING_MATERIALS = new IdentityHashMap<>();
     private static final int MIN_BUILDING_MATERIALS = 8;
     private static final Kind[] ACTIVITY_LABEL_ORDER = { Kind.STORAGE, Kind.BUILD, Kind.CIRCUIT, Kind.FARM, Kind.BUILDING_MATERIAL,
@@ -308,15 +306,9 @@ public class ChunkInsights extends Module {
         if (level == null) return;
         // A full packet can replace a chunk in place while a scan is in progress.
         ChunkPos pos = event.chunk().getPos();
-        removeLeadCells(pos);
-        leadOverlayState.chunkChanged(pos);
-        boundaryClues.invalidate(pos);
-        Work old = work.remove(pos);
-        if (old != null) {
-            queue.remove(old);
-            if (active == old) active = null;
-        }
-        results.remove(pos);
+        Work old = work.get(pos);
+        if (old != null && old.queued) queue.remove(old);
+        forgetLoadedChunk(pos);
         previewStorage(event.chunk(), null, null);
         schedule(event.chunk());
         if (deepTunnels.get()) scheduleNeighbors(event.chunk().getPos(), -1, 1, -1, 1);
@@ -354,9 +346,23 @@ public class ChunkInsights extends Module {
         if (level == null || level != mc.level) return;
         ChunkPos pos = event.chunk().getPos();
         Work existing = work.get(pos);
-        if (existing != null && existing.chunk == event.chunk()) removeLeadCells(pos);
-        // A cleared-floor observation can also depend on this chunk.
-        if (existing == null || existing.chunk == event.chunk() || clearedAreaActive()) leadOverlayState.chunkChanged(pos);
+        if (existing != null && existing.chunk != event.chunk()) {
+            // Floor observations can depend on this position even if the queued chunk differs.
+            if (clearedAreaActive()) leadOverlayState.chunkChanged(pos);
+            return;
+        }
+        if (existing != null && existing.queued) queue.remove(existing);
+        forgetLoadedChunk(pos);
+        if (deepTunnels.get()) scheduleNeighbors(pos, -1, 1, -1, 1);
+    }
+
+    private void forgetLoadedChunk(ChunkPos pos) {
+        Work removed = work.remove(pos);
+        if (removed != null && removed == active) active = null;
+        results.remove(pos);
+        removeLeadCells(pos);
+        boundaryClues.invalidate(pos);
+        leadOverlayState.chunkChanged(pos);
     }
 
     private void previewStorage(LevelChunk chunk, BlockPos changed, BlockState newState) {
@@ -466,14 +472,12 @@ public class ChunkInsights extends Module {
         if (++cleanupTicks >= 20) {
             cleanupTicks = 0;
             List<ChunkPos> unloaded = new ArrayList<>();
-            work.entrySet().removeIf(entry -> {
-                if (loaded(entry.getKey()) == entry.getValue().chunk) return false;
-                unloaded.add(entry.getKey());
-                return true;
-            });
-            for (ChunkPos pos : unloaded) { results.remove(pos); removeLeadCells(pos); boundaryClues.invalidate(pos); leadOverlayState.chunkChanged(pos); }
+            for (var entry : work.entrySet()) {
+                if (loaded(entry.getKey()) != entry.getValue().chunk) unloaded.add(entry.getKey());
+            }
+            for (ChunkPos pos : unloaded) forgetLoadedChunk(pos);
             if (deepTunnels.get()) for (ChunkPos pos : unloaded) scheduleNeighbors(pos, -1, 1, -1, 1);
-            queue.removeIf(entry -> work.get(entry.chunk.getPos()) != entry);
+            if (!unloaded.isEmpty()) queue.removeIf(entry -> work.get(entry.chunk.getPos()) != entry);
         }
         int remaining = budget.get();
         while (remaining > 0) {
@@ -487,9 +491,10 @@ public class ChunkInsights extends Module {
             if (work.get(active.chunk.getPos()) != active || loaded(active.chunk.getPos()) != active.chunk) { active = null; continue; }
             remaining -= active.scan(remaining);
             if (active.done()) {
-                Result result = active.finish();
-                results.put(active.chunk.getPos(), result);
+                // A block update can make an in-progress scan mix old and new evidence.
                 if (!active.dirty) {
+                    Result result = active.finish();
+                    results.put(active.chunk.getPos(), result);
                     remember(active.chunk.getPos(), result, false);
                     if (baseLeads.get() && active.leadScan != null) {
                         var snapshot = active.leadScan.snapshot();
@@ -730,15 +735,7 @@ public class ChunkInsights extends Module {
         return null;
     }
     static boolean isStorage(Block b) {
-        return STORAGE_TYPES.computeIfAbsent(b, block -> {
-            BlockState state = block.defaultBlockState();
-            if (!state.hasBlockEntity()) return false;
-            return block == Blocks.ENDER_CHEST || block instanceof ShulkerBoxBlock || BlockEntityTypes.CHEST.isValid(state)
-                || BlockEntityTypes.TRAPPED_CHEST.isValid(state) || BlockEntityTypes.BARREL.isValid(state)
-                || BlockEntityTypes.HOPPER.isValid(state) || BlockEntityTypes.DROPPER.isValid(state)
-                || BlockEntityTypes.DISPENSER.isValid(state) || BlockEntityTypes.CRAFTER.isValid(state)
-                || BlockEntityTypes.SHELF.isValid(state);
-        });
+        return StorageBlocks.isChunkEvidence(b.defaultBlockState());
     }
     private static boolean isLight(Block b) { return b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH || b == Blocks.GLOWSTONE || b == Blocks.SEA_LANTERN || b == Blocks.REDSTONE_LAMP; }
     static boolean isBuildingMaterial(Block block) {

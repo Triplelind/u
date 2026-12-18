@@ -1,5 +1,6 @@
 package meteordevelopment.meteorclient.systems.modules.render;
 
+import meteordevelopment.meteorclient.utils.world.StorageBlocks;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
@@ -7,6 +8,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.Strategy;
@@ -39,6 +41,15 @@ public final class StorageBlockStatesTest {
         testScanQueueFairness();
         testRefreshRechecksKnownPositions();
         testRefreshInterleavesAndTracksUpdates();
+        testUnloadDropsOnlyTheExactChunk();
+        var furnace = Blocks.FURNACE.defaultBlockState();
+        check(StorageBlockStates.type(furnace) == BlockEntityTypes.FURNACE && !StorageBlocks.isChunkEvidence(furnace),
+            "Storage ESP can show furnaces without counting them as storage evidence in Chunk Insights");
+        for (Block copper : Blocks.COPPER_CHEST.asList()) {
+            var state = copper.defaultBlockState();
+            check(StorageBlockStates.type(state) == BlockEntityTypes.CHEST && StorageBlocks.isChunkEvidence(state),
+                "all copper chest variants are recognized by both modules");
+        }
 
         var history = new OpenedStorageHistory();
         var connection = new Object();
@@ -186,6 +197,28 @@ public final class StorageBlockStatesTest {
         check(index.positions(chunk).isEmpty() && !index.isPending(chunk), "unloaded pending chunk is dropped");
         index.clear();
         check(index.positions(chunk).isEmpty(), "world reset drops all retained positions");
+    }
+
+    private static void testUnloadDropsOnlyTheExactChunk() {
+        var pos = new ChunkPos(0, 0);
+        var blocks = section();
+        var chest = new BlockPos(0, -64, 0);
+        blocks.setBlockState(0, 0, 0, Blocks.CHEST.defaultBlockState());
+        var first = fakeChunk(pos, blocks);
+        var replacement = fakeChunk(pos, blocks);
+        var index = new StorageBlockStates(state -> state.is(Blocks.CHEST));
+        index.queue(first);
+        index.tick(8192, _ -> first);
+        check(index.positions(first).contains(chest), "completed storage is indexed");
+        index.queue(replacement);
+        index.forget(first);
+        check(index.positions(first).isEmpty() && index.isPending(replacement),
+            "forgetting the old chunk drops its index without discarding replacement work");
+        index.tick(2, _ -> replacement);
+        check(index.positions(replacement).contains(chest), "pending scan exposes storage");
+        index.forget(replacement);
+        check(index.positions(replacement).isEmpty() && !index.isPending(replacement),
+            "unload immediately drops pending positions and work");
     }
 
     private static TestChunk fakeChunk(ChunkPos pos, LevelChunkSection blocks) {

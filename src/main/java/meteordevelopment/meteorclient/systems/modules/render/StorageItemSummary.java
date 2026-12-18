@@ -8,7 +8,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
 
-/** Summarizes only items present in client-tracked shelf or item-component data. */
+/** Summarizes only items present in client-tracked block entity or item-component data. */
 final class StorageItemSummary {
     private static final int MAX_STACKS = 3;
     private static final int MAX_NAME_CODE_POINTS = 32;
@@ -17,6 +17,10 @@ final class StorageItemSummary {
     private int stacks;
 
     static String shelf(Iterable<ItemStack> items) {
+        return items(items);
+    }
+
+    static String items(Iterable<ItemStack> items) {
         StorageItemSummary summary = new StorageItemSummary();
         for (ItemStack item : items) {
             if (!item.isEmpty()) {

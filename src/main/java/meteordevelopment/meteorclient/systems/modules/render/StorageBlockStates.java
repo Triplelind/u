@@ -5,20 +5,16 @@
 
 package meteordevelopment.meteorclient.systems.modules.render;
 
-import meteordevelopment.meteorclient.settings.StorageBlockListSetting;
+import meteordevelopment.meteorclient.utils.world.StorageBlocks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntityType;
-import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -30,31 +26,6 @@ import java.util.function.Predicate;
 final class StorageBlockStates {
     private static final int CHUNK_SCAN_SLICE = 1024;
     private static final int INITIAL_SCAN_PREFIX = 64;
-
-    private static Map<Block, BlockEntityType<?>> buildTypes() {
-        Map<Block, BlockEntityType<?>> types = new IdentityHashMap<>();
-        for (Block block : BuiltInRegistries.BLOCK) {
-            BlockState state = block.defaultBlockState();
-            if (!state.hasBlockEntity()) continue;
-
-            if (BlockEntityTypes.SHELF.isValid(state)) {
-                types.put(block, BlockEntityTypes.SHELF);
-                continue;
-            }
-
-            for (BlockEntityType<?> type : StorageBlockListSetting.STORAGE_BLOCKS) {
-                if (type.isValid(state)) {
-                    types.put(block, type);
-                    break;
-                }
-            }
-        }
-        return types;
-    }
-
-    private static final class BlockTypes {
-        static final Map<Block, BlockEntityType<?>> TYPES = buildTypes();
-    }
 
     // Completed entries must not keep unloaded chunks alive. Only pending scans own a chunk reference.
     private final Map<LevelChunk, Set<BlockPos>> positions = new WeakHashMap<>();
@@ -71,7 +42,7 @@ final class StorageBlockStates {
     }
 
     static BlockEntityType<?> type(BlockState state) {
-        return BlockTypes.TYPES.get(state.getBlock());
+        return StorageBlocks.type(state);
     }
 
     Set<BlockPos> positions(LevelChunk chunk) {
@@ -124,6 +95,12 @@ final class StorageBlockStates {
             if (job.scan.done(sections.length)) positions.put(job.chunk, job.scan.positions);
             else pending.putLast(entry.getKey(), job);
         }
+    }
+
+    void forget(LevelChunk chunk) {
+        positions.remove(chunk);
+        Pending job = pending.get(chunk.getPos());
+        if (job != null && job.chunk == chunk) pending.remove(chunk.getPos());
     }
 
     void clear() {

@@ -1717,6 +1717,1023 @@ public class ESP extends Module {
     private record LastSeen(EntityType<?> type, String name, AABB box, long seenAt) {}
     private record LastSeenEdge(double x, double y, double dx, double dy) {}
 
+    // Motion review
+
+    private static final int REVIEW_MAX_CLIPS = 8;
+    private static final int REVIEW_MAX_SECONDS = 90;
+    private static final int REVIEW_MAX_BOOKMARKS = 24;
+    private static final int REVIEW_PATH_LINES = 192;
+    private static final int REVIEW_TICKS_PER_SECOND = 20;
+
+    private final SettingGroup sgReview = settings.createGroup("Motion Review");
+
+    private final Setting<Boolean> reviewEnabled = sgReview.add(new BoolSetting.Builder()
+        .name("motion-review")
+        .description("Record and replay an aimed entity's observed movement in the current world.")
+        .defaultValue(false)
+        .onChanged(enabled -> { if (!enabled) clearMotionReview(); })
+        .build());
+
+    private final Setting<Keybind> reviewRecordKey = sgReview.add(new KeybindSetting.Builder()
+        .name("record-aimed-entity")
+        .description("Start recording the aimed entity, or finish the current recording.")
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Keybind> reviewBookmarkKey = sgReview.add(new KeybindSetting.Builder()
+        .name("bookmark-review-frame")
+        .description("Mark a moment in the recording or active replay.")
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Keybind> reviewPlayKey = sgReview.add(new KeybindSetting.Builder()
+        .name("toggle-review-playback")
+        .description("Play or pause the active replay; opens the newest clip if none is selected.")
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Integer> reviewDuration = sgReview.add(new IntSetting.Builder()
+        .name("recording-seconds")
+        .description("Maximum length of the next recording, measured in client ticks.")
+        .defaultValue(30)
+        .range(5, REVIEW_MAX_SECONDS)
+        .sliderRange(5, REVIEW_MAX_SECONDS)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Integer> reviewInterval = sgReview.add(new IntSetting.Builder()
+        .name("sample-every-ticks")
+        .description("Ticks between samples in the next recording. Smaller values capture finer motion.")
+        .defaultValue(4)
+        .range(1, 20)
+        .sliderRange(1, 20)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Integer> reviewRange = sgReview.add(new IntSetting.Builder()
+        .name("recording-range")
+        .description("Finish a recording if the observed entity moves farther than this distance from you.")
+        .defaultValue(96)
+        .range(8, 256)
+        .sliderRange(8, 160)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Double> reviewSpeed = sgReview.add(new DoubleSetting.Builder()
+        .name("playback-speed")
+        .description("Playback speed relative to the original client ticks.")
+        .defaultValue(1)
+        .range(0.25, 4)
+        .sliderRange(0.25, 4)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Boolean> reviewLoop = sgReview.add(new BoolSetting.Builder()
+        .name("loop-selection")
+        .description("Replay the selected interval repeatedly.")
+        .defaultValue(false)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Boolean> reviewPath = sgReview.add(new BoolSetting.Builder()
+        .name("show-recorded-path")
+        .description("Draw the selected historical interval in the world during replay.")
+        .defaultValue(true)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<Boolean> reviewGroundColors = sgReview.add(new BoolSetting.Builder()
+        .name("color-airborne-motion")
+        .description("Use a separate color for observed airborne samples.")
+        .defaultValue(true)
+        .visible(() -> reviewEnabled.get() && reviewPath.get())
+        .build());
+
+    private final Setting<Boolean> reviewOcclusion = sgReview.add(new BoolSetting.Builder()
+        .name("occlude-replay")
+        .description("Hide the historical path and marker behind terrain.")
+        .defaultValue(true)
+        .visible(reviewEnabled::get)
+        .build());
+
+    private final Setting<SettingColor> reviewPathColor = sgReview.add(new ColorSetting.Builder()
+        .name("review-path-color")
+        .description("Color of the historical motion path.")
+        .defaultValue(new SettingColor(68, 192, 235, 170))
+        .visible(() -> reviewEnabled.get() && reviewPath.get())
+        .build());
+
+    private final Setting<SettingColor> reviewAirColor = sgReview.add(new ColorSetting.Builder()
+        .name("review-air-color")
+        .description("Color of historical airborne motion.")
+        .defaultValue(new SettingColor(235, 173, 83, 180))
+        .visible(() -> reviewEnabled.get() && reviewPath.get() && reviewGroundColors.get())
+        .build());
+
+    private final Setting<SettingColor> reviewCursorColor = sgReview.add(new ColorSetting.Builder()
+        .name("review-cursor-color")
+        .description("Color of the historical position at the replay cursor.")
+        .defaultValue(new SettingColor(245, 231, 155, 240))
+        .visible(reviewEnabled::get)
+        .build());
+
+    private ClientLevel reviewLevel;
+    private long reviewTick;
+    private long reviewSequence;
+    private ReviewRecording reviewRecording;
+    private final List<ReviewClip> reviewClips = new ArrayList<>(REVIEW_MAX_CLIPS);
+    private ReviewPlayback reviewPlayback;
+    private final Color reviewLineColor = new Color();
+
+    enum ReviewEnd {
+        Manual("stopped"),
+        Limit("time limit"),
+        Lost("entity no longer loaded"),
+        Range("out of recording range"),
+        Invalid("invalid position");
+
+        private final String title;
+
+        ReviewEnd(String title) {
+            this.title = title;
+        }
+    }
+
+    record ReviewSample(int tick, double x, double y, double z, float width, float height,
+                        boolean grounded, float health, boolean beginsSegment) {
+        boolean valid() {
+            return Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)
+                && Float.isFinite(width) && width > 0 && Float.isFinite(height) && height > 0;
+        }
+
+        ReviewSample withBreak(boolean separated) {
+            return new ReviewSample(tick, x, y, z, width, height, grounded, health, separated);
+        }
+
+        double distanceSquared(ReviewSample previous) {
+            double dx = x - previous.x;
+            double dy = y - previous.y;
+            double dz = z - previous.z;
+            return dx * dx + dy * dy + dz * dz;
+        }
+
+        BlockPos block() {
+            return BlockPos.containing(x, y, z);
+        }
+    }
+
+    private record ReviewSubject(int id, UUID uuid, String name, String type) {}
+
+    record ReviewPathLine(int start, int end, boolean airborne) {}
+
+    record ReviewStats(int duration, int coveredTicks, int gaps, double horizontal,
+                               double distance, double ascent, double descent, double peakSpeed,
+                               int airborneTicks, int takeoffs, int landings, float healthStart,
+                               float healthEnd, float healthMin, float healthMax) {
+        double meanSpeed() {
+            return coveredTicks == 0 ? 0 : distance * REVIEW_TICKS_PER_SECOND / coveredTicks;
+        }
+
+        double airbornePercent() {
+            return coveredTicks == 0 ? 0 : airborneTicks * 100.0 / coveredTicks;
+        }
+    }
+
+    static final class ReviewAnalyzer {
+        private ReviewAnalyzer() {}
+
+        static boolean discontinuity(ReviewSample previous, ReviewSample current, int interval) {
+            int elapsed = current.tick() - previous.tick();
+            // Give fast legitimate movement room, but never bridge a missed sample or a large correction.
+            double limit = Math.max(8, elapsed * 3.0);
+            return elapsed <= 0 || elapsed > interval || current.distanceSquared(previous) > limit * limit;
+        }
+
+        static ReviewStats summarize(List<ReviewSample> samples, int first, int last) {
+            int gaps = 0;
+            int coveredTicks = 0;
+            int airborneTicks = 0;
+            int takeoffs = 0;
+            int landings = 0;
+            double horizontal = 0;
+            double distance = 0;
+            double ascent = 0;
+            double descent = 0;
+            double peak = 0;
+            float min = Float.NaN;
+            float max = Float.NaN;
+            for (int i = first; i <= last; i++) {
+                var current = samples.get(i);
+                if (Float.isFinite(current.health())) {
+                    min = Float.isNaN(min) ? current.health() : Math.min(min, current.health());
+                    max = Float.isNaN(max) ? current.health() : Math.max(max, current.health());
+                }
+                if (i == first) continue;
+                if (current.beginsSegment()) {
+                    gaps++;
+                    continue;
+                }
+                var previous = samples.get(i - 1);
+                int elapsed = current.tick() - previous.tick();
+                if (elapsed <= 0) continue;
+                coveredTicks += elapsed;
+                double dy = current.y() - previous.y();
+                double span = Math.sqrt(current.distanceSquared(previous));
+                distance += span;
+                horizontal += Math.hypot(current.x() - previous.x(), current.z() - previous.z());
+                ascent += Math.max(0, dy);
+                descent += Math.max(0, -dy);
+                peak = Math.max(peak, span * REVIEW_TICKS_PER_SECOND / elapsed);
+                if (!previous.grounded()) airborneTicks += elapsed;
+                if (previous.grounded() && !current.grounded()) takeoffs++;
+                if (!previous.grounded() && current.grounded()) landings++;
+            }
+            var start = samples.get(first);
+            var end = samples.get(last);
+            return new ReviewStats(end.tick() - start.tick(), coveredTicks, gaps, horizontal, distance,
+                ascent, descent, peak, airborneTicks, takeoffs, landings, start.health(), end.health(), min, max);
+        }
+
+        static int floorIndex(List<ReviewSample> samples, double tick, int low, int high) {
+            while (low < high) {
+                int middle = (low + high + 1) >>> 1;
+                if (samples.get(middle).tick() <= tick) low = middle;
+                else high = middle - 1;
+            }
+            return low;
+        }
+
+        static ReviewSample interpolated(List<ReviewSample> samples, double tick, int first, int last) {
+            int index = floorIndex(samples, tick, first, last);
+            var start = samples.get(index);
+            if (index == last || tick <= start.tick()) return start;
+            var end = samples.get(index + 1);
+            if (end.beginsSegment()) return null;
+            double delta = (tick - start.tick()) / (end.tick() - start.tick());
+            return new ReviewSample(start.tick(), Mth.lerp(delta, start.x(), end.x()),
+                Mth.lerp(delta, start.y(), end.y()), Mth.lerp(delta, start.z(), end.z()),
+                start.width(), start.height(), start.grounded(), start.health(), false);
+        }
+
+        static List<ReviewPathLine> path(List<ReviewSample> samples, int first, int last, int lineBudget) {
+            if (first >= last || lineBudget <= 0) return List.of();
+            // Split by continuity and ground state before applying the shared rendering budget.
+            List<ReviewPathLine> runs = new ArrayList<>();
+            int start = first;
+            int end = first;
+            boolean airborne = !samples.get(first).grounded();
+            for (int i = first + 1; i <= last; i++) {
+                if (samples.get(i).beginsSegment()) {
+                    if (start < end) runs.add(new ReviewPathLine(start, end, airborne));
+                    start = end = i;
+                    airborne = !samples.get(i).grounded();
+                    continue;
+                }
+                boolean nextAirborne = !samples.get(i - 1).grounded();
+                if (nextAirborne != airborne) {
+                    if (start < end) runs.add(new ReviewPathLine(start, end, airborne));
+                    start = end;
+                    airborne = nextAirborne;
+                }
+                end = i;
+            }
+            if (start < end) runs.add(new ReviewPathLine(start, end, airborne));
+            return simplifyPath(samples, runs, lineBudget);
+        }
+
+        private record ReviewPathSplit(ReviewPathLine line, int pivot, double error) {}
+
+        private static List<ReviewPathLine> simplifyPath(List<ReviewSample> samples, List<ReviewPathLine> runs, int budget) {
+            if (runs.size() > budget) {
+                // When even one line per run exceeds the budget, prefer longer observed runs.
+                runs.sort(Comparator.comparingInt((ReviewPathLine line) -> line.end() - line.start())
+                    .reversed().thenComparingInt(ReviewPathLine::start));
+                runs.subList(budget, runs.size()).clear();
+            }
+            PriorityQueue<ReviewPathSplit> candidates = new PriorityQueue<>(
+                Comparator.comparingDouble(ReviewPathSplit::error).reversed()
+                    .thenComparingInt(split -> split.line().start()));
+            for (var run : runs) candidates.add(split(samples, run));
+            while (candidates.size() < budget && !candidates.isEmpty() && candidates.peek().error() > 0.04) {
+                var candidate = candidates.remove();
+                var line = candidate.line();
+                candidates.add(split(samples, new ReviewPathLine(line.start(), candidate.pivot(), line.airborne())));
+                candidates.add(split(samples, new ReviewPathLine(candidate.pivot(), line.end(), line.airborne())));
+            }
+            return candidates.stream().map(ReviewPathSplit::line)
+                .sorted(Comparator.comparingInt(ReviewPathLine::start)).toList();
+        }
+
+        private static ReviewPathSplit split(List<ReviewSample> samples, ReviewPathLine line) {
+            var start = samples.get(line.start());
+            var end = samples.get(line.end());
+            double dx = end.x() - start.x();
+            double dy = end.y() - start.y();
+            double dz = end.z() - start.z();
+            double length = dx * dx + dy * dy + dz * dz;
+            int pivot = -1;
+            double error = 0;
+            for (int i = line.start() + 1; i < line.end(); i++) {
+                var point = samples.get(i);
+                double x = point.x() - start.x();
+                double y = point.y() - start.y();
+                double z = point.z() - start.z();
+                double along = length == 0 ? 0 : Math.clamp((x * dx + y * dy + z * dz) / length, 0, 1);
+                x -= dx * along;
+                y -= dy * along;
+                z -= dz * along;
+                double deviation = x * x + y * y + z * z;
+                if (deviation > error) {
+                    pivot = i;
+                    error = deviation;
+                }
+            }
+            return new ReviewPathSplit(line, pivot, error);
+        }
+    }
+
+    private static final class ReviewRecording {
+        private final ReviewSubject subject;
+        private final long started;
+        private final int duration;
+        private final int interval;
+        private final double rangeSquared;
+        private final List<ReviewSample> samples = new ArrayList<>();
+        private final List<Integer> bookmarks = new ArrayList<>();
+
+        ReviewRecording(ReviewSubject subject, long started, int duration, int interval, double rangeSquared) {
+            this.subject = subject;
+            this.started = started;
+            this.duration = duration;
+            this.interval = interval;
+            this.rangeSquared = rangeSquared;
+        }
+
+        void append(ReviewSample sample) {
+            var previous = samples.isEmpty() ? null : samples.getLast();
+            if (previous != null && sample.tick() <= previous.tick()) return;
+            samples.add(sample.withBreak(previous == null || ReviewAnalyzer.discontinuity(previous, sample, interval)));
+        }
+
+        boolean due(int elapsed) {
+            return elapsed >= duration || elapsed - samples.getLast().tick() >= interval;
+        }
+
+        boolean bookmark() {
+            int index = samples.size() - 1;
+            if (bookmarks.size() >= REVIEW_MAX_BOOKMARKS || bookmarks.contains(index)) return false;
+            bookmarks.add(index);
+            return true;
+        }
+    }
+
+    private record ReviewClip(long number, ReviewSubject subject, ReviewEnd end, List<ReviewSample> samples,
+                              List<Integer> bookmarks) {}
+
+    private static final class ReviewPlayback {
+        private final ReviewClip clip;
+        private final List<Integer> bookmarks;
+        private int first;
+        private int last;
+        private double cursor;
+        private boolean playing;
+        private List<ReviewPathLine> path;
+        private ReviewStats stats;
+
+        ReviewPlayback(ReviewClip clip) {
+            this.clip = clip;
+            this.bookmarks = clip.bookmarks();
+            resetRange();
+        }
+
+        void resetRange() {
+            first = 0;
+            last = clip.samples().size() - 1;
+            rebuild();
+        }
+
+        private void rebuild() {
+            path = ReviewAnalyzer.path(clip.samples(), first, last, REVIEW_PATH_LINES);
+            stats = ReviewAnalyzer.summarize(clip.samples(), first, last);
+            seek(cursor);
+        }
+
+        void setStart() {
+            first = frame();
+            rebuild();
+        }
+
+        void setEnd() {
+            last = frame();
+            rebuild();
+        }
+
+        int frame() {
+            return ReviewAnalyzer.floorIndex(clip.samples(), cursor, first, last);
+        }
+
+        void seek(double tick) {
+            cursor = Math.clamp(tick, startTick(), endTick());
+        }
+
+        void seekFrame(int index) {
+            seek(clip.samples().get(Math.clamp(index, first, last)).tick());
+        }
+
+        int startTick() {
+            return clip.samples().get(first).tick();
+        }
+
+        int endTick() {
+            return clip.samples().get(last).tick();
+        }
+
+        boolean toggle() {
+            if (startTick() == endTick()) return false;
+            if (!playing && cursor >= endTick()) seek(startTick());
+            playing = !playing;
+            return true;
+        }
+
+        void advance(double speed, boolean loop) {
+            if (!playing) return;
+            int duration = endTick() - startTick();
+            if (duration <= 0) {
+                playing = false;
+                return;
+            }
+            double tick = cursor + speed;
+            if (tick > endTick() && loop) tick = startTick() + (tick - startTick()) % duration;
+            seek(tick);
+            if (!loop && cursor >= endTick()) playing = false;
+        }
+
+        boolean bookmark() {
+            int index = frame();
+            if (bookmarks.size() >= REVIEW_MAX_BOOKMARKS || bookmarks.contains(index)) return false;
+            bookmarks.add(index);
+            bookmarks.sort(Integer::compareTo);
+            return true;
+        }
+
+        ReviewSample position() {
+            return ReviewAnalyzer.interpolated(clip.samples(), cursor, first, last);
+        }
+    }
+
+    private void clearMotionReview() {
+        reviewLevel = null;
+        reviewTick = 0;
+        reviewSequence = 0;
+        reviewRecording = null;
+        reviewClips.clear();
+        reviewPlayback = null;
+    }
+
+    private boolean reviewInWorld() {
+        return isActive() && reviewEnabled.get() && mc.level != null && mc.player != null;
+    }
+
+    private boolean currentReview(ClientLevel level) {
+        return reviewInWorld() && reviewLevel == level && mc.level == level;
+    }
+
+    private void syncMotionReviewLevel() {
+        if (reviewLevel == mc.level) return;
+        clearMotionReview();
+        reviewLevel = mc.level;
+    }
+
+    private void updateMotionReview() {
+        if (!reviewInWorld()) return;
+        syncMotionReviewLevel();
+        reviewTick++;
+        if (reviewPlayback != null) reviewPlayback.advance(reviewSpeed.get(), reviewLoop.get());
+        var recording = reviewRecording;
+        if (recording == null) return;
+        Entity entity = reviewLevel.getEntity(recording.subject.id());
+        if (entity == null || entity.isRemoved() || !entity.getUUID().equals(recording.subject.uuid())) {
+            finishMotionReview(ReviewEnd.Lost);
+            return;
+        }
+        int elapsed = (int) (reviewTick - recording.started);
+        var sample = sampleMotionReview(entity, elapsed);
+        if (!sample.valid()) {
+            finishMotionReview(ReviewEnd.Invalid);
+            return;
+        }
+        if (entity.distanceToSqr(mc.player) > recording.rangeSquared) {
+            finishMotionReview(ReviewEnd.Range);
+            return;
+        }
+        if (recording.due(elapsed)) recording.append(sample);
+        if (elapsed >= recording.duration) finishMotionReview(ReviewEnd.Limit);
+    }
+
+    private static ReviewSample sampleMotionReview(Entity entity, int elapsed) {
+        var bounds = entity.getBoundingBox();
+        float width = (float) Math.max(bounds.getXsize(), bounds.getZsize());
+        float health = entity instanceof LivingEntity living ? living.getHealth() : Float.NaN;
+        return new ReviewSample(elapsed, entity.getX(), entity.getY(), entity.getZ(),
+            width, (float) bounds.getYsize(), entity.onGround(), health, false);
+    }
+
+    private void finishMotionReview(ReviewEnd reason) {
+        var recording = reviewRecording;
+        reviewRecording = null;
+        if (recording == null) return;
+        if (recording.samples.size() < 2) {
+            warning("No clip saved: recording ended before a second valid sample.");
+            return;
+        }
+        var clip = new ReviewClip(++reviewSequence, recording.subject, reason,
+            List.copyOf(recording.samples), new ArrayList<>(recording.bookmarks));
+        reviewClips.addFirst(clip);
+        if (reviewClips.size() > REVIEW_MAX_CLIPS) {
+            var removed = reviewClips.removeLast();
+            if (reviewPlayback != null && reviewPlayback.clip == removed) reviewPlayback = null;
+        }
+        info("Saved motion clip #%d (%s).", clip.number(), reason.title);
+    }
+
+    private void toggleMotionRecording() {
+        if (reviewRecording != null) {
+            finishMotionReview(ReviewEnd.Manual);
+            return;
+        }
+        if (!(mc.hitResult instanceof EntityHitResult hit)) {
+            warning("Aim at an entity to start a motion recording.");
+            return;
+        }
+        Entity entity = hit.getEntity();
+        if (entity.isRemoved() || entity == mc.player || entity.level() != mc.level) return;
+        double limit = reviewRange.get();
+        if (entity.distanceToSqr(mc.player) > limit * limit) {
+            warning("The selected entity is outside the recording range.");
+            return;
+        }
+        var sample = sampleMotionReview(entity, 0);
+        if (!sample.valid()) {
+            warning("The selected entity does not have usable bounds.");
+            return;
+        }
+        var key = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+        var subject = new ReviewSubject(entity.getId(), entity.getUUID(),
+            watchSafeText(entity.getName().getString()), key == null ? "entity" : key.toString());
+        reviewRecording = new ReviewRecording(subject, reviewTick, reviewDuration.get() * REVIEW_TICKS_PER_SECOND,
+            reviewInterval.get(), limit * limit);
+        reviewRecording.append(sample);
+        info("Recording %s. Press the key again to finish.", subject.name());
+    }
+
+    @EventHandler
+    private void onMotionReviewKey(KeyInputEvent event) {
+        if (event.action == KeyAction.Press) handleMotionReviewKey(reviewRecordKey.get().matches(event.input),
+            reviewBookmarkKey.get().matches(event.input), reviewPlayKey.get().matches(event.input));
+    }
+
+    @EventHandler
+    private void onMotionReviewMouse(MouseClickEvent event) {
+        if (event.action == KeyAction.Press) handleMotionReviewKey(reviewRecordKey.get().matches(event.input),
+            reviewBookmarkKey.get().matches(event.input), reviewPlayKey.get().matches(event.input));
+    }
+
+    private void handleMotionReviewKey(boolean record, boolean bookmark, boolean play) {
+        if (!(record || bookmark || play) || !reviewInWorld() || mc.gui.screen() != null || mc.gui.hud.isHidden()) return;
+        syncMotionReviewLevel();
+        if (record) {
+            toggleMotionRecording();
+        } else if (bookmark) {
+            boolean added;
+            if (reviewRecording != null) added = reviewRecording.bookmark();
+            else if (reviewPlayback != null) added = reviewPlayback.bookmark();
+            else {
+                warning("Start a recording or open a motion clip first.");
+                return;
+            }
+            if (added) info("Bookmarked the observed frame.");
+            else warning("This frame is already bookmarked or the bookmark limit was reached.");
+        } else {
+            if (reviewPlayback == null && !reviewClips.isEmpty()) reviewPlayback = new ReviewPlayback(reviewClips.getFirst());
+            if (reviewPlayback == null) warning("Record a motion clip first.");
+            else if (!reviewPlayback.toggle()) warning("Select at least two frames to play this interval.");
+        }
+    }
+
+    private void renderMotionReview(Render3DEvent event) {
+        var playback = reviewPlayback;
+        if (!currentReview(reviewLevel) || playback == null || mc.gui.hud.isHidden()) return;
+        var renderer = reviewOcclusion.get() ? event.depthRenderer : event.renderer;
+        if (renderer == null) return;
+        if (reviewPath.get()) drawMotionReviewPath(renderer, playback);
+        var point = playback.position();
+        if (point != null) {
+            double radius = point.width() * 0.5;
+            var color = reviewCursorColor.get();
+            renderer.box(point.x() - radius, point.y(), point.z() - radius,
+                point.x() + radius, point.y() + point.height(), point.z() + radius,
+                color, color, ShapeMode.Lines, 0);
+        }
+    }
+
+    private void drawMotionReviewPath(Renderer3D renderer, ReviewPlayback playback) {
+        for (var line : playback.path) {
+            var start = playback.clip.samples().get(line.start());
+            var end = playback.clip.samples().get(line.end());
+            var color = line.airborne() && reviewGroundColors.get() ? reviewAirColor.get() : reviewPathColor.get();
+            if (end.tick() > playback.cursor) reviewLineColor.set(color).a(color.a / 3);
+            else reviewLineColor.set(color);
+            renderer.line(start.x(), start.y() + 0.08, start.z(), end.x(), end.y() + 0.08, end.z(), reviewLineColor);
+        }
+    }
+
+    private enum ReviewEventKind {
+        Bookmark("Bookmark"),
+        Gap("Gap before sample"),
+        Takeoff("Ground contact lost"),
+        Landing("Ground contact restored"),
+        Health("Observed health changed");
+
+        private final String title;
+
+        ReviewEventKind(String title) {
+            this.title = title;
+        }
+    }
+
+    private record ReviewEvent(int frame, ReviewEventKind kind, String detail) {}
+
+    private static List<ReviewEvent> reviewEvents(ReviewPlayback playback, boolean bookmarksOnly) {
+        List<ReviewEvent> result = new ArrayList<>();
+        var samples = playback.clip.samples();
+        int bookmark = 0;
+        for (int i = playback.first; i <= playback.last; i++) {
+            while (bookmark < playback.bookmarks.size() && playback.bookmarks.get(bookmark) < i) bookmark++;
+            if (bookmark < playback.bookmarks.size() && playback.bookmarks.get(bookmark) == i) {
+                result.add(new ReviewEvent(i, ReviewEventKind.Bookmark, ""));
+            }
+            if (bookmarksOnly || i == playback.first) continue;
+            var point = samples.get(i);
+            if (point.beginsSegment()) {
+                result.add(new ReviewEvent(i, ReviewEventKind.Gap, "Path is unknown"));
+                continue;
+            }
+            var previous = samples.get(i - 1);
+            if (previous.grounded() != point.grounded()) {
+                result.add(new ReviewEvent(i, point.grounded() ? ReviewEventKind.Landing : ReviewEventKind.Takeoff, ""));
+            }
+            if (Float.isFinite(previous.health()) && Float.isFinite(point.health())
+                && Math.abs(point.health() - previous.health()) >= 0.5f) {
+                result.add(new ReviewEvent(i, ReviewEventKind.Health,
+                    reviewDecimal(previous.health()) + " → " + reviewDecimal(point.health()) + " HP"));
+            }
+        }
+        return result;
+    }
+
+    private static final class ReviewMenu {
+        private int eventsPage;
+        private boolean bookmarksOnly;
+        private ReviewComparison comparison;
+    }
+
+    private record ReviewComparison(long clip, int firstTick, int lastTick, ReviewStats stats) {}
+
+    private void addMotionReviewBrowser(GuiTheme theme, WVerticalList list) {
+        list.add(theme.label("Motion Review"));
+        WTable table = list.add(theme.table()).expandX().widget();
+        var menu = new ReviewMenu();
+        var level = mc.level;
+        var controls = list.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Refresh review")).widget().action = () -> fillMotionReviewBrowser(theme, table, menu, level);
+        controls.add(theme.button("Finish recording")).widget().action = () -> {
+            if (currentReview(level)) finishMotionReview(ReviewEnd.Manual);
+            fillMotionReviewBrowser(theme, table, menu, level);
+        };
+        controls.add(theme.button("Hide replay")).widget().action = () -> {
+            if (currentReview(level)) reviewPlayback = null;
+            fillMotionReviewBrowser(theme, table, menu, level);
+        };
+        fillMotionReviewBrowser(theme, table, menu, level);
+    }
+
+    private void fillMotionReviewBrowser(GuiTheme theme, WTable table, ReviewMenu menu, ClientLevel level) {
+        table.clear();
+        if (!currentReview(level)) {
+            table.add(theme.label("Open the ESP menu while Motion Review is active in a world."));
+            return;
+        }
+        if (reviewRecording != null) {
+            var recording = reviewRecording;
+            table.add(theme.label("Recording " + recording.subject.name() + " · "
+                + reviewTime(reviewTick - recording.started) + " · " + recording.samples.size() + " samples"));
+            table.row();
+        }
+        if (reviewClips.isEmpty()) {
+            table.add(theme.label("Bind Record Aimed Entity, point at an entity, and press the key."));
+            return;
+        }
+        table.add(theme.label("Saved clips · this world session only"));
+        table.row();
+        Runnable refresh = () -> fillMotionReviewBrowser(theme, table, menu, level);
+        for (ReviewClip clip : reviewClips) {
+            var row = table.add(theme.horizontalList()).widget();
+            String duration = reviewTime(clip.samples().getLast().tick());
+            row.add(theme.label("#" + clip.number() + " · " + clip.subject().name() + " · " + duration));
+            row.add(theme.button("Open")).widget().action = () -> {
+                if (!currentReview(level) || !reviewClips.contains(clip)) return;
+                if (reviewPlayback == null || reviewPlayback.clip != clip) reviewPlayback = new ReviewPlayback(clip);
+                menu.eventsPage = 0;
+                refresh.run();
+            };
+            table.row();
+        }
+        var playback = reviewPlayback;
+        if (playback == null) return;
+        addReviewPlaybackControls(theme, table, menu, level, playback, refresh);
+    }
+
+    private boolean currentPlayback(ClientLevel level, ReviewPlayback playback) {
+        return currentReview(level) && playback == reviewPlayback;
+    }
+
+    private void addReviewPlaybackControls(GuiTheme theme, WTable table, ReviewMenu menu, ClientLevel level,
+                                           ReviewPlayback playback, Runnable refresh) {
+        var clip = playback.clip;
+        table.add(theme.label("Historical replay #" + clip.number() + " · " + clip.end().title));
+        table.row();
+        table.add(theme.label(clip.subject().type() + " · " + clip.samples().size() + " samples"));
+        table.row();
+        var readout = table.add(theme.label(reviewFrameText(playback))).widget();
+        table.row();
+
+        if (playback.startTick() < playback.endTick()) {
+            var slider = table.add(theme.slider(playback.cursor, playback.startTick(), playback.endTick())).expandX().widget();
+            slider.action = () -> {
+                if (!currentPlayback(level, playback)) return;
+                playback.playing = false;
+                playback.seekFrame(ReviewAnalyzer.floorIndex(clip.samples(), slider.get(), playback.first, playback.last));
+                readout.set(reviewFrameText(playback));
+            };
+            table.row();
+        }
+
+        var transport = table.add(theme.horizontalList()).widget();
+        transport.add(theme.button(playback.playing ? "Pause" : "Play")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            if (!playback.toggle()) warning("Select at least two frames to play this interval.");
+            refresh.run();
+        };
+        transport.add(theme.button("Previous frame")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            playback.playing = false;
+            playback.seekFrame(playback.frame() - 1);
+            refresh.run();
+        };
+        transport.add(theme.button("Next frame")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            playback.playing = false;
+            playback.seekFrame(playback.frame() + 1);
+            refresh.run();
+        };
+        transport.add(theme.button("Bookmark frame")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            if (!playback.bookmark()) warning("This frame is already bookmarked or the bookmark limit was reached.");
+            refresh.run();
+        };
+        table.row();
+
+        var trim = table.add(theme.horizontalList()).widget();
+        trim.add(theme.button("Start here")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            playback.playing = false;
+            playback.setStart();
+            menu.eventsPage = 0;
+            refresh.run();
+        };
+        trim.add(theme.button("End here")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            playback.playing = false;
+            playback.setEnd();
+            menu.eventsPage = 0;
+            refresh.run();
+        };
+        trim.add(theme.button("Reset interval")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            playback.resetRange();
+            menu.eventsPage = 0;
+            refresh.run();
+        };
+        trim.add(theme.button("Copy interval CSV")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            copyObservationReport(buildReviewReport(level, playback), "motion");
+        };
+        table.row();
+
+        addReviewStats(theme, table, playback);
+        addReviewComparison(theme, table, menu, level, playback, refresh);
+        addReviewEvents(theme, table, menu, level, playback, refresh);
+        var management = table.add(theme.horizontalList()).widget();
+        management.add(theme.button("Copy frame coordinates")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            BlockPos pos = clip.samples().get(playback.frame()).block();
+            mc.keyboardHandler.setClipboard(pos.toShortString() + " (" + level.dimension().identifier() + ") · historical motion sample");
+            info("Copied historical frame coordinates.");
+        };
+        management.add(theme.button("Remove this clip")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            reviewClips.remove(clip);
+            reviewPlayback = null;
+            if (menu.comparison != null && menu.comparison.clip() == clip.number()) menu.comparison = null;
+            menu.eventsPage = 0;
+            refresh.run();
+        };
+        table.row();
+    }
+
+    private static void addReviewStats(GuiTheme theme, WTable table, ReviewPlayback playback) {
+        var stats = playback.stats;
+        table.add(theme.label("Interval " + reviewTime(playback.startTick()) + " → " + reviewTime(playback.endTick())
+            + " · observed " + reviewTime(stats.coveredTicks()) + " of " + reviewTime(stats.duration())));
+        table.row();
+        table.add(theme.label("Path " + reviewDecimal(stats.distance()) + " b · horizontal "
+            + reviewDecimal(stats.horizontal()) + " b · " + stats.gaps() + " gaps"));
+        table.row();
+        table.add(theme.label("Climbed " + reviewDecimal(stats.ascent()) + " b · descended " + reviewDecimal(stats.descent()) + " b"));
+        table.row();
+        table.add(theme.label("Mean " + reviewDecimal(stats.meanSpeed()) + " b/s · peak sampled "
+            + reviewDecimal(stats.peakSpeed()) + " b/s"));
+        table.row();
+        table.add(theme.label("Airborne at samples: " + reviewDecimal(stats.airbornePercent())
+            + "% of observed time · takeoffs " + stats.takeoffs() + " · landings " + stats.landings()));
+        table.row();
+        if (Float.isFinite(stats.healthMin())) {
+            table.add(theme.label("Sampled health: " + reviewHealth(stats.healthStart()) + " → "
+                + reviewHealth(stats.healthEnd()) + " · range " + reviewHealth(stats.healthMin()) + "–" + reviewHealth(stats.healthMax())));
+            table.row();
+        }
+    }
+
+    private void addReviewComparison(GuiTheme theme, WTable table, ReviewMenu menu, ClientLevel level,
+                                     ReviewPlayback playback, Runnable refresh) {
+        var controls = table.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Use interval as baseline")).widget().action = () -> {
+            if (!currentPlayback(level, playback)) return;
+            menu.comparison = new ReviewComparison(playback.clip.number(), playback.startTick(), playback.endTick(), playback.stats);
+            refresh.run();
+        };
+        if (menu.comparison != null) {
+            controls.add(theme.button("Clear baseline")).widget().action = () -> {
+                menu.comparison = null;
+                refresh.run();
+            };
+        }
+        table.row();
+        var comparison = menu.comparison;
+        if (comparison == null) return;
+        var reference = comparison.stats();
+        var actual = playback.stats;
+        table.add(theme.label("Baseline: clip #" + comparison.clip() + " · " + reviewTime(comparison.firstTick())
+            + " → " + reviewTime(comparison.lastTick())));
+        table.row();
+        table.add(theme.label("Path " + reviewSigned(actual.distance() - reference.distance())
+            + " b · observed time " + reviewSigned((actual.coveredTicks() - reference.coveredTicks()) / 20.0) + " s"));
+        table.row();
+        if (actual.coveredTicks() > 0 && reference.coveredTicks() > 0) {
+            table.add(theme.label("Mean speed " + reviewSigned(actual.meanSpeed() - reference.meanSpeed())
+                + " b/s · airborne " + reviewSigned(actual.airbornePercent() - reference.airbornePercent()) + " percentage points"));
+            table.row();
+        }
+    }
+
+    private void addReviewEvents(GuiTheme theme, WTable table, ReviewMenu menu, ClientLevel level,
+                                 ReviewPlayback playback, Runnable refresh) {
+        var events = reviewEvents(playback, menu.bookmarksOnly);
+        var page = StorageSightingBrowser.page(events, menu.eventsPage, 5);
+        menu.eventsPage = page.index();
+        table.add(theme.label((menu.bookmarksOnly ? "Bookmarks" : "Notable samples") + " · "
+            + page.total() + " · page " + (page.index() + 1) + "/" + page.pages()));
+        table.row();
+        for (ReviewEvent event : page.entries()) {
+            var row = table.add(theme.horizontalList()).widget();
+            var point = playback.clip.samples().get(event.frame());
+            row.add(theme.label(reviewTime(point.tick()) + " · " + event.kind().title
+                + (event.detail().isEmpty() ? "" : " · " + event.detail())));
+            row.add(theme.button("Jump")).widget().action = () -> {
+                if (!currentPlayback(level, playback)) return;
+                playback.playing = false;
+                playback.seekFrame(event.frame());
+                refresh.run();
+            };
+            if (event.kind() == ReviewEventKind.Bookmark) {
+                row.add(theme.button("Remove bookmark")).widget().action = () -> {
+                    if (!currentPlayback(level, playback)) return;
+                    playback.bookmarks.remove(Integer.valueOf(event.frame()));
+                    refresh.run();
+                };
+            }
+            table.row();
+        }
+        var paging = table.add(theme.horizontalList()).widget();
+        paging.add(theme.button("Earlier events")).widget().action = () -> {
+            menu.eventsPage = Math.max(0, menu.eventsPage - 1);
+            refresh.run();
+        };
+        paging.add(theme.button("Later events")).widget().action = () -> {
+            menu.eventsPage++;
+            refresh.run();
+        };
+        paging.add(theme.button(menu.bookmarksOnly ? "All events" : "Bookmarks only")).widget().action = () -> {
+            menu.bookmarksOnly = !menu.bookmarksOnly;
+            menu.eventsPage = 0;
+            refresh.run();
+        };
+        table.row();
+    }
+
+    private static ObservationCsv buildReviewReport(ClientLevel level, ReviewPlayback playback) {
+        var report = new ObservationCsv("clip", "dimension", "entity_type", "name", "client_tick", "x", "y", "z",
+            "grounded", "health", "gap_before", "bookmark");
+        var clip = playback.clip;
+        // Keep both endpoint frames when the selected range exceeds the clipboard row cap.
+        int count = playback.last - playback.first + 1;
+        int rows = Math.min(ObservationCsv.MAX_ROWS, count);
+        int priorIndex = playback.first - 1;
+        for (int i = 0; i < rows; i++) {
+            int index = rows == 1 ? playback.first : playback.first + i * (count - 1) / (rows - 1);
+            var sample = clip.samples().get(index);
+            boolean gapBefore = false;
+            for (int frame = priorIndex + 1; frame <= index; frame++) {
+                gapBefore |= clip.samples().get(frame).beginsSegment();
+            }
+            priorIndex = index;
+            report.add(clip.number(), level.dimension().identifier(), clip.subject().type(), clip.subject().name(),
+                sample.tick(), sample.x(), sample.y(), sample.z(), sample.grounded(),
+                Float.isFinite(sample.health()) ? sample.health() : null,
+                gapBefore, playback.bookmarks.contains(index));
+        }
+        report.omitted += count - rows;
+        return report;
+    }
+
+    private static String reviewFrameText(ReviewPlayback playback) {
+        var sample = playback.clip.samples().get(playback.frame());
+        return "Observed " + reviewTime(sample.tick()) + " · " + sample.block().toShortString()
+            + " · " + (sample.grounded() ? "grounded" : "airborne")
+            + (Float.isFinite(sample.health()) ? " · " + reviewHealth(sample.health()) : "");
+    }
+
+    private static String reviewTime(double ticks) {
+        return String.format(Locale.ROOT, "%.2f s", ticks / REVIEW_TICKS_PER_SECOND);
+    }
+
+    private static String reviewDecimal(double value) {
+        return String.format(Locale.ROOT, "%.1f", value);
+    }
+
+    private static String reviewSigned(double value) {
+        return String.format(Locale.ROOT, "%+.1f", value);
+    }
+
+    private static String reviewHealth(float health) {
+        return Float.isFinite(health) ? reviewDecimal(health) + " HP" : "unknown";
+    }
+
+    private HudPanel motionReviewPanel(Render2DEvent event, HudPanel radarPanel, HudPanel focusPanel,
+                                       HudPanel watchPanel, HudPanel activityPanel) {
+        if (!currentReview(reviewLevel) || reviewRecording == null && reviewPlayback == null) return null;
+        int width = Math.min(184, event.screenWidth - PANEL_MARGIN * 2);
+        if (width < 100) return null;
+        int y = PANEL_MARGIN;
+        if (radarPanel != null) y = Math.max(y, radarPanel.bottom() + PANEL_MARGIN);
+        if (focusPanel != null) y = Math.max(y, focusPanel.bottom() + PANEL_MARGIN);
+        if (watchPanel != null) y = Math.max(y, watchPanel.bottom() + PANEL_MARGIN);
+        if (activityPanel != null) y = Math.max(y, activityPanel.bottom() + PANEL_MARGIN);
+        return y + 26 <= event.screenHeight - 42
+            ? new HudPanel((event.screenWidth - width) / 2, y, width, 26) : null;
+    }
+
+    private void drawMotionReviewPanel(Render2DEvent event, HudPanel panel) {
+        String title;
+        String subtitle;
+        int accent;
+        if (reviewRecording != null) {
+            var recording = reviewRecording;
+            title = "Recording motion";
+            long elapsed = (reviewTick - recording.started) / REVIEW_TICKS_PER_SECOND;
+            subtitle = elapsed + " s · " + recording.subject.name();
+            accent = 0xFFEF805D;
+        } else {
+            var playback = reviewPlayback;
+            title = "Historical replay #" + playback.clip.number() + (playback.playing ? "" : " · paused");
+            subtitle = (int) (playback.cursor / REVIEW_TICKS_PER_SECOND) + " s · " + playback.clip.subject().name();
+            accent = withAlpha(reviewCursorColor.get(), 255);
+        }
+        drawPanel(event, panel, accent);
+        drawHudText(event, title, panel.x() + 5, panel.y() + 4, panel.width() - 10, PANEL_FG);
+        drawHudText(event, subtitle, panel.x() + 5, panel.y() + 14, panel.width() - 10, PANEL_MUTED);
+    }
+
     public ESP() {
         super(Categories.Render, "esp", "Renders entities through walls.");
     }
@@ -1735,6 +2752,7 @@ public class ESP extends Module {
         if (gearEnabled.get()) addGearBrowser(theme, list);
         if (effectsCatalogEnabled.get()) addEffectCatalogBrowser(theme, list);
         if (linkExplorer.get()) addLinkBrowser(theme, list);
+        if (reviewEnabled.get()) addMotionReviewBrowser(theme, list);
         list.add(theme.label("Historical entity locations; current positions are unknown."));
         WTable table = list.add(theme.table()).widget();
         int[] page = {0};
@@ -2056,6 +3074,7 @@ public class ESP extends Module {
     }
 
     private void clearEntityState() {
+        clearMotionReview();
         clearEffectCatalog();
         clearLinkExplorer();
         clearProjectileMonitor();
@@ -2121,6 +3140,7 @@ public class ESP extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
+        updateMotionReview();
         if (focus != null && focusedEntity() == null) clearFocus();
         refreshRadar();
         updateWatch();
@@ -2206,6 +3226,7 @@ public class ESP extends Module {
     static final class WatchTracker {
         static final int MAX_TRACKED = 256;
         private final java.util.Map<UUID, WatchTrack> tracked = new java.util.HashMap<>();
+        private final Set<UUID> removedDuringSample = new java.util.HashSet<>();
         private final java.util.ArrayDeque<WatchEvent> history = new java.util.ArrayDeque<>();
         private long generation;
         private boolean primed;
@@ -2229,20 +3250,34 @@ public class ESP extends Module {
             this.historyLimit = Math.clamp(historyLimit, 1, 128);
             this.tick = tick;
             generation++;
+            removedDuringSample.clear();
             arrivals = 0;
             overflow = 0;
             trimHistory();
         }
 
         void observe(WatchObservation observation) {
-            if (observation == null || !observation.valid()) return;
+            if (observation == null || !observation.valid() || removedDuringSample.contains(observation.uuid())) return;
             WatchTrack existing = tracked.get(observation.uuid());
             if (existing != null) {
                 if (existing.generation == generation) return;
+                // A new runtime ID can indicate an unload/reload between samples.
+                // Rebaseline it without inferring a crossing from the old instance.
+                if (existing.last.entityId() != observation.entityId()) {
+                    if (inside(observation, radius, vertical)) {
+                        existing.generation = generation;
+                        existing.last = observation;
+                    } else {
+                        tracked.remove(observation.uuid());
+                        removedDuringSample.add(observation.uuid());
+                    }
+                    return;
+                }
                 existing.generation = generation;
                 existing.last = observation;
                 if (!inside(observation, radius + buffer, expandedHeight())) {
                     tracked.remove(observation.uuid());
+                    removedDuringSample.add(observation.uuid());
                     if (departures) record(WatchTransition.Departed, observation);
                 }
                 return;
@@ -2284,6 +3319,7 @@ public class ESP extends Module {
 
         void clear() {
             tracked.clear();
+            removedDuringSample.clear();
             history.clear();
             generation = 0;
             primed = false;
@@ -6291,7 +7327,7 @@ public class ESP extends Module {
                                int minimumLevel, int range, int height, int limit) {}
 
     record EffectCatalogSnapshot(ClientLevel level, EffectCatalogConfig config, List<EffectSubject> subjects,
-                                 int eligible, long tick) {
+                                 List<EffectSubject> matchingSubjects, int eligible, long tick) {
         boolean truncated() {
             return eligible > subjects.size();
         }
@@ -6417,7 +7453,64 @@ public class ESP extends Module {
 
     private static final Comparator<EffectSubject> EFFECT_NEAREST = Comparator
         .comparingDouble((EffectSubject subject) -> subject.distanceSquared()).thenComparing(EffectSubject::uuid);
-    private final PriorityQueue<EffectSubject> effectCandidates = new PriorityQueue<>(EFFECT_NEAREST.reversed());
+
+    // The journal needs empty observations to detect a final effect being removed.
+    // The display independently retains the nearest entities with matching effects.
+    static final class EffectSamples {
+        private final PriorityQueue<EffectSubject> baseline = new PriorityQueue<>(EFFECT_NEAREST.reversed());
+        private final PriorityQueue<EffectSubject> matching = new PriorityQueue<>(EFFECT_NEAREST.reversed());
+        private int limit;
+
+        void begin(int limit) {
+            clear();
+            this.limit = Math.clamp(limit, 1, 128);
+        }
+
+        private boolean accepts(PriorityQueue<EffectSubject> queue, double distance, UUID uuid) {
+            if (limit <= 0 || uuid == null || !Double.isFinite(distance) || distance < 0) return false;
+            if (queue.size() < limit) return true;
+            EffectSubject worst = queue.element();
+            int comparison = Double.compare(distance, worst.distanceSquared());
+            return comparison < 0 || (comparison == 0 && uuid.compareTo(worst.uuid()) < 0);
+        }
+
+        boolean acceptsBaseline(double distance, UUID uuid) {
+            return accepts(baseline, distance, uuid);
+        }
+
+        boolean acceptsMatching(double distance, UUID uuid) {
+            return accepts(matching, distance, uuid);
+        }
+
+        void offer(EffectSubject subject) {
+            if (subject == null || !subject.valid()) return;
+            if (acceptsBaseline(subject.distanceSquared(), subject.uuid())) {
+                if (baseline.size() >= limit) baseline.remove();
+                baseline.add(subject);
+            }
+            if (!subject.effects().isEmpty() && acceptsMatching(subject.distanceSquared(), subject.uuid())) {
+                if (matching.size() >= limit) matching.remove();
+                matching.add(subject);
+            }
+        }
+
+        private static List<EffectSubject> ordered(PriorityQueue<EffectSubject> queue) {
+            List<EffectSubject> result = new ArrayList<>(queue);
+            result.sort(EFFECT_NEAREST);
+            return List.copyOf(result);
+        }
+
+        List<EffectSubject> baseline() { return ordered(baseline); }
+        List<EffectSubject> matching() { return ordered(matching); }
+
+        void clear() {
+            baseline.clear();
+            matching.clear();
+            limit = 0;
+        }
+    }
+
+    private final EffectSamples effectSamples = new EffectSamples();
     private final EffectChangeJournal effectJournal = new EffectChangeJournal();
     private final WorldMarkerLabelLayout effectLabelLayout = new WorldMarkerLabelLayout();
     private final WorldMarkerLabel.CondensedBatch effectLabelBatch = new WorldMarkerLabel.CondensedBatch();
@@ -6432,7 +7525,7 @@ public class ESP extends Module {
     private int effectCatalogUntilScan;
 
     private void clearEffectCatalog() {
-        effectCandidates.clear();
+        effectSamples.clear();
         effectJournal.clear();
         effectEdgeHints.clear();
         effectCatalogLevel = null;
@@ -6478,7 +7571,6 @@ public class ESP extends Module {
         private final Vec3 origin;
         private final String[] terms;
         private final Set<net.minecraft.world.effect.MobEffect> selected;
-        private final int limit;
         private int eligible;
 
         private EffectScan(EffectCatalogConfig config, Vec3 origin) {
@@ -6486,8 +7578,7 @@ public class ESP extends Module {
             this.origin = origin;
             terms = searchTerms(config.search());
             selected = new java.util.HashSet<>(config.effects());
-            limit = Math.clamp(config.limit(), 1, 128);
-            effectCandidates.clear();
+            effectSamples.begin(config.limit());
         }
 
         @Override
@@ -6497,31 +7588,29 @@ public class ESP extends Module {
             double distance = entity.distanceToSqr(origin);
             if (!dropInRange(distance, entity.getY() - origin.y, config.range(), config.height())) return;
             eligible++;
-            if (effectCandidates.size() >= limit) {
-                EffectSubject last = effectCandidates.element();
-                int cmp = Double.compare(distance, last.distanceSquared());
-                if (cmp > 0 || cmp == 0 && entity.getUUID().compareTo(last.uuid()) >= 0) return;
-            }
+            UUID uuid = entity.getUUID();
+            boolean baselineCandidate = effectSamples.acceptsBaseline(distance, uuid);
+            boolean matchingCandidate = effectSamples.acceptsMatching(distance, uuid);
+            if (!baselineCandidate && (!matchingCandidate || living.getActiveEffects().isEmpty())) return;
             String name = watchSafeText(entity.getName().getString());
             var key = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
             String type = key == null ? "entity" : watchSafeText(key.getPath());
             List<EffectEntry> effects = readCatalogEffects(living, name, type, selected, terms, config.benefit(), config.minimumLevel());
-            EffectSubject subject = new EffectSubject(entity.getUUID(), entity.getId(), name, type,
+            if (!baselineCandidate && effects.isEmpty()) return;
+            EffectSubject subject = new EffectSubject(uuid, entity.getId(), name, type,
                 entity.getX(), entity.getY(), entity.getZ(), distance, List.copyOf(effects));
-            if (!subject.valid()) return;
-            if (effectCandidates.size() >= limit) effectCandidates.remove();
-            effectCandidates.add(subject);
+            effectSamples.offer(subject);
         }
 
         private void finish() {
-            List<EffectSubject> subjects = new ArrayList<>(effectCandidates);
-            subjects.sort(EFFECT_NEAREST);
-            effectCandidates.clear();
+            List<EffectSubject> subjects = effectSamples.baseline();
+            List<EffectSubject> matchingSubjects = effectSamples.matching();
+            effectSamples.clear();
             if (effectsCatalogChanges.get()) {
                 effectJournal.update(subjects, effectCatalogTick, effectsCatalogHistory.get(), effectsCatalogHistoryAge.get() * 20L);
                 notifyEffectChanges(effectJournal.newChanges());
             }
-            effectCatalogSnapshot = new EffectCatalogSnapshot(effectCatalogLevel, config, List.copyOf(subjects), eligible, effectCatalogTick);
+            effectCatalogSnapshot = new EffectCatalogSnapshot(effectCatalogLevel, config, subjects, matchingSubjects, eligible, effectCatalogTick);
         }
     }
 
@@ -6686,7 +7775,7 @@ public class ESP extends Module {
             return;
         }
         Vec3 origin = mc.player.position();
-        List<EffectSubject> subjects = orderedEffectSubjects(snapshot.subjects(), origin);
+        List<EffectSubject> subjects = orderedEffectSubjects(snapshot.matchingSubjects(), origin);
         List<EffectGroup> groups = menu.view == EffectCatalogView.Effects ? groupEffectSubjects(subjects) : List.of();
         List<EffectChange> changes = menu.view == EffectCatalogView.Changes ? effectJournal.recent() : List.of();
         int total = switch (menu.view) {
@@ -6699,7 +7788,7 @@ public class ESP extends Module {
         menu.page = Math.clamp(menu.page, 0, pages - 1);
         table.add(theme.label(menu.view + " · " + total + " rows · page " + (menu.page + 1) + "/" + pages));
         table.row();
-        table.add(theme.label(snapshot.subjects().size() + "/" + snapshot.eligible() + " nearby entities sampled"
+        table.add(theme.label("Nearby change baseline: " + snapshot.subjects().size() + "/" + snapshot.eligible()
             + (snapshot.truncated() ? " · sample limit reached" : "")));
         table.row();
         if (menu.view == EffectCatalogView.Changes && !effectsCatalogChanges.get()) {
@@ -6765,7 +7854,7 @@ public class ESP extends Module {
     }
 
     private boolean currentEffectSubject(EffectCatalogSnapshot snapshot, EffectSubject subject) {
-        return effectCatalogCurrent(snapshot) && subject != null && snapshot.subjects().contains(subject);
+        return effectCatalogCurrent(snapshot) && subject != null && snapshot.matchingSubjects().contains(subject);
     }
 
     private LivingEntity currentEffectEntity(EffectCatalogSnapshot snapshot, EffectSubject subject) {
@@ -6913,7 +8002,7 @@ public class ESP extends Module {
         double scale = mc.getWindow().calculateScale(1, false);
         int drawn = 0;
         effectLabelBatch.begin(event.graphics);
-        for (EffectSubject subject : orderedEffectSubjects(snapshot.subjects(), mc.player.position())) {
+        for (EffectSubject subject : orderedEffectSubjects(snapshot.matchingSubjects(), mc.player.position())) {
             if (drawn >= effectsCatalogDisplay.get()) break;
             LivingEntity entity = resolveEffectSubject(snapshot.level(), subject);
             if (entity == null || entity == mc.getCameraEntity()) continue;
@@ -7552,7 +8641,7 @@ public class ESP extends Module {
         ObservationCsv report = newEffectReport();
         String dimension = snapshot.level().dimension().identifier().toString();
         long age = Math.max(0, effectCatalogTick - snapshot.tick());
-        for (EffectSubject subject : snapshot.subjects()) {
+        for (EffectSubject subject : snapshot.matchingSubjects()) {
             for (EffectEntry effect : subject.effects()) {
                 report.add("effect_at_scan", dimension, age, snapshot.subjects().size(), snapshot.eligible(),
                     snapshot.truncated(), subject.uuid().toString(), subject.name(), subject.type(),
@@ -7745,6 +8834,8 @@ public class ESP extends Module {
         if (watchPanel != null) watchPanel.reserve(layout, scale);
         HudPanel activityPanel = activityPanelBounds(event, radarPanel, focusedPanel, watchPanel);
         if (activityPanel != null) activityPanel.reserve(layout, scale);
+        HudPanel reviewPanel = motionReviewPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel);
+        if (reviewPanel != null) reviewPanel.reserve(layout, scale);
     }
 
     @EventHandler
@@ -7759,6 +8850,8 @@ public class ESP extends Module {
         if (watchPanel != null) drawWatchPanel(event, watchPanel);
         HudPanel activityPanel = activityPanelBounds(event, radarPanel, focusedPanel, watchPanel);
         if (activityPanel != null) drawActivityPanel(event, activityPanel);
+        HudPanel reviewPanel = motionReviewPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel);
+        if (reviewPanel != null) drawMotionReviewPanel(event, reviewPanel);
         if (!showFocus) return;
         if (focusMarker.get()) drawFocusMarker(event, target);
         if (focusedPanel != null) drawFocusCard(event, focusedPanel, target);
@@ -8065,6 +9158,7 @@ public class ESP extends Module {
         drawProjectileBoxes(event);
         drawProjectileTrails(event);
         drawObservedLinks(event);
+        renderMotionReview(event);
         boolean drawLinks = relationshipLines.get();
         if (showLastSeenMarkers()) {
             int limit = historicalMarkerLimit(), drawn = 0;

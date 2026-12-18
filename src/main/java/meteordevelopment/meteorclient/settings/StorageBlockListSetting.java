@@ -21,7 +21,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.entity.BlockEntityType;
-import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import meteordevelopment.meteorclient.utils.world.StorageBlocks;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -30,24 +30,7 @@ import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 public class StorageBlockListSetting extends Setting<List<BlockEntityType<?>>> {
-    public static final BlockEntityType<?>[] STORAGE_BLOCKS = new BlockEntityType[]{
-        BlockEntityTypes.BARREL,
-        BlockEntityTypes.BLAST_FURNACE,
-        BlockEntityTypes.BREWING_STAND,
-        BlockEntityTypes.CAMPFIRE,
-        BlockEntityTypes.CHEST,
-        BlockEntityTypes.CHISELED_BOOKSHELF,
-        BlockEntityTypes.CRAFTER,
-        BlockEntityTypes.DISPENSER,
-        BlockEntityTypes.DECORATED_POT,
-        BlockEntityTypes.DROPPER,
-        BlockEntityTypes.ENDER_CHEST,
-        BlockEntityTypes.FURNACE,
-        BlockEntityTypes.HOPPER,
-        BlockEntityTypes.SHULKER_BOX,
-        BlockEntityTypes.SMOKER,
-        BlockEntityTypes.TRAPPED_CHEST,
-    };
+    public static final BlockEntityType<?>[] STORAGE_BLOCKS = StorageBlocks.configurableTypes();
 
     public static final Registry<BlockEntityType<?>> REGISTRY = new SRegistry();
 

@@ -49,6 +49,7 @@ import meteordevelopment.meteorclient.utils.render.postprocess.PostProcessShader
 import meteordevelopment.meteorclient.utils.world.Dir;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -56,6 +57,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.util.profiling.Profiler;
 import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.ChunkPos;
@@ -64,12 +66,14 @@ import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.block.entity.CampfireBlockEntity;
 import net.minecraft.world.level.block.entity.ShelfBlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.item.component.ItemContainerContents;
 import org.joml.Vector3d;
 
 import java.util.ArrayList;
@@ -86,6 +90,7 @@ public class StorageESP extends Module {
     private final SettingGroup sgSightings = settings.createGroup("Storage Sightings");
     private final SettingGroup sgClusters = settings.createGroup("Storage Groups");
     private final SettingGroup sgBeams = settings.createGroup("Storage Beams");
+    private final SettingGroup sgReceivedItems = settings.createGroup("Received Item Finder");
     private static final int STORAGE_SCAN_BUDGET = 8192;
     private static final int CLUSTER_LIMIT = 2048;
     private static final int CLUSTER_SCAN_BUDGET = 16384;
@@ -162,6 +167,56 @@ public class StorageESP extends Module {
     private final Setting<Boolean> individualBeams = sgBeams.add(new BoolSetting.Builder()
         .name("individual-beams").description("Mark the nearest 16 currently observed storage blocks, including isolated ones.")
         .defaultValue(false).build());
+
+    private final Setting<Boolean> itemFinderEnabled = sgReceivedItems.add(new BoolSetting.Builder()
+        .name("received-item-finder")
+        .description("Search item data received for shelves, campfires, and displayed shulker items.")
+        .defaultValue(false).onChanged(_ -> clearItemFinder()).build());
+
+    private final Setting<String> itemFinderQuery = sgReceivedItems.add(new StringSetting.Builder()
+        .name("received-item-search")
+        .description("Find stacks by item name or registry ID. Separate words with spaces; empty shows all received stacks.")
+        .defaultValue("").visible(itemFinderEnabled::get).build());
+
+    private final Setting<ReceivedItemFinder.SourceFilter> itemFinderSource = sgReceivedItems.add(new EnumSetting.Builder<ReceivedItemFinder.SourceFilter>()
+        .name("received-item-source").description("Select which received item sources to search.")
+        .defaultValue(ReceivedItemFinder.SourceFilter.All).visible(itemFinderEnabled::get).build());
+
+    private final Setting<Integer> itemFinderRange = sgReceivedItems.add(new IntSetting.Builder()
+        .name("received-item-range").description("Maximum distance from your player to an observed source.")
+        .defaultValue(128).range(8, 512).sliderRange(8, 256).visible(itemFinderEnabled::get).build());
+
+    private final Setting<Integer> itemFinderLimit = sgReceivedItems.add(new IntSetting.Builder()
+        .name("received-item-limit").description("Maximum number of nearest matching stacks to retain per sample.")
+        .defaultValue(64).range(1, ReceivedItemFinder.MAX_RESULTS).sliderRange(1, ReceivedItemFinder.MAX_RESULTS)
+        .visible(itemFinderEnabled::get).build());
+
+    private final Setting<Boolean> itemJournalEnabled = sgReceivedItems.add(new BoolSetting.Builder()
+        .name("received-item-journal")
+        .description("Remember newly observed matches and count changes between complete samples.")
+        .defaultValue(false).onChanged(_ -> clearItemJournal()).visible(itemFinderEnabled::get).build());
+
+    private final Setting<Integer> itemJournalLimit = sgReceivedItems.add(new IntSetting.Builder()
+        .name("item-journal-limit").description("Maximum number of historical observations to retain for this session.")
+        .defaultValue(64).range(1, ReceivedItemJournal.MAX_HISTORY).sliderRange(1, ReceivedItemJournal.MAX_HISTORY)
+        .visible(() -> itemFinderEnabled.get() && itemJournalEnabled.get()).build());
+
+    private final Setting<Integer> itemJournalSeconds = sgReceivedItems.add(new IntSetting.Builder()
+        .name("item-journal-seconds").description("How long to keep historical item observations in the current world.")
+        .defaultValue(180).range(5, 900).sliderRange(5, 300)
+        .visible(() -> itemFinderEnabled.get() && itemJournalEnabled.get()).build());
+
+    private final Setting<Boolean> itemJournalAlert = sgReceivedItems.add(new BoolSetting.Builder()
+        .name("item-journal-chat-alert").description("Notify in chat when a complete sample records observations.")
+        .defaultValue(false).visible(() -> itemFinderEnabled.get() && itemJournalEnabled.get()).build());
+
+    private final Setting<ReceivedItemJournal.Filter> itemJournalFilter = sgReceivedItems.add(new EnumSetting.Builder<ReceivedItemJournal.Filter>()
+        .name("item-journal-filter").description("Filter historical events by newly observed matches or count changes.")
+        .defaultValue(ReceivedItemJournal.Filter.All).visible(() -> itemFinderEnabled.get() && itemJournalEnabled.get()).build());
+
+    private final Setting<String> itemJournalSearch = sgReceivedItems.add(new StringSetting.Builder()
+        .name("item-journal-search").description("Filter historical observations by item name or registry ID.")
+        .defaultValue("").visible(() -> itemFinderEnabled.get() && itemJournalEnabled.get()).build());
 
     private final Setting<Integer> individualBeamHeight = sgBeams.add(new IntSetting.Builder()
         .name("individual-beam-height").description("Maximum height of individual storage markers in blocks.")
@@ -258,8 +313,13 @@ public class StorageESP extends Module {
 
     private final Setting<Boolean> receivedItemDetails = sgGeneral.add(new BoolSetting.Builder()
         .name("received-item-details")
-        .description("Show received shelf items and shulker item contents in live labels when available.")
+        .description("Show received shelf and campfire items and shulker item contents in live labels when available.")
         .defaultValue(true).visible(showLiveLabels::get).build());
+
+    private final Setting<Boolean> receivedStateDetails = sgGeneral.add(new BoolSetting.Builder()
+        .name("received-state-details")
+        .description("Show received block states such as book slots, brewing bottles, and whether furnaces are lit.")
+        .defaultValue(false).visible(showLiveLabels::get).build());
 
     private final Setting<Boolean> storageVehicles = sgGeneral.add(new BoolSetting.Builder()
         .name("storage-vehicles")
@@ -497,6 +557,7 @@ public class StorageESP extends Module {
         clearSightings();
         clearLiveLabels();
         clearStorageGroups();
+        clearItemFinder();
     }
 
     @EventHandler
@@ -508,11 +569,14 @@ public class StorageESP extends Module {
         clearSightings();
         clearLiveLabels();
         clearStorageGroups();
+        clearItemFinder();
     }
 
     public boolean wantsPacketReports() { return isActive() && packetReportMarkers.get(); }
 
     public boolean wantsStorageSightings() { return isActive() && storageSightings.get(); }
+
+    public boolean wantsChunkUnloadEvents() { return isActive() && (storageSightings.get() || blockStateFallback.get()); }
 
     private void clearSightings() {
         sightings.clear();
@@ -528,9 +592,12 @@ public class StorageESP extends Module {
 
     @EventHandler
     private void onChunkUnloading(ChunkUnloadingEvent event) {
-        if (!wantsStorageSightings() || mc.level == null) return;
-        syncSightings();
-        captureSightings(event.chunk(), System.nanoTime());
+        if (mc.level == null) return;
+        if (wantsStorageSightings()) {
+            syncSightings();
+            captureSightings(event.chunk(), System.nanoTime());
+        }
+        if (scanLevel == mc.level) blockStates.forget(event.chunk());
     }
 
     @EventHandler
@@ -640,6 +707,7 @@ public class StorageESP extends Module {
         if (mc.level == null) return;
         syncReceiptLevel();
         tickStorageGroups();
+        tickItemFinder();
         if (storageSightings.get()) {
             syncSightings();
             sightings.expire(System.nanoTime(), sightingSeconds.get() * 1_000_000_000L);
@@ -670,7 +738,7 @@ public class StorageESP extends Module {
 
     private void tickStorageGroups() {
         if (!storageGroups.get()) return;
-        int filter = Objects.hash(storageBlocks.get(), shelves.get(), hideOpened.get(), blockStateFallback.get(), groupRadius.get(), groupMinimum.get());
+        int filter = storageGroupFilter();
         if (clusterLevel != mc.level || clusterFilterHash != filter) {
             clearStorageGroups();
             clusterLevel = mc.level;
@@ -686,6 +754,10 @@ public class StorageESP extends Module {
                 clusterRefreshTicks = 20;
             }
         } else if (!clusterCaptureRequested && --clusterRefreshTicks <= 0) clusterCaptureRequested = true;
+    }
+
+    private int storageGroupFilter() {
+        return Objects.hash(storageBlocks.get(), shelves.get(), hideOpened.get(), blockStateFallback.get(), groupRadius.get(), groupMinimum.get());
     }
 
     private Set<BlockPos> openedBlocks() {
@@ -870,6 +942,24 @@ public class StorageESP extends Module {
         WButton save = list.add(theme.button("Save Selected Marker as Waypoint")).expandX().widget();
         save.action = this::saveSelectedMarker;
 
+        if (itemFinderEnabled.get()) addReceivedItemBrowser(theme, list);
+        if (itemFinderEnabled.get() && itemJournalEnabled.get()) addItemJournalBrowser(theme, list);
+
+        list.add(theme.label("Observed storage groups: centers are approximate."));
+        WTable groupTable = list.add(theme.table()).widget();
+        int[] groupPage = {0};
+        fillStorageGroupBrowser(theme, groupTable, groupPage);
+        var groupControls = list.add(theme.horizontalList()).widget();
+        groupControls.add(theme.button("Previous groups")).widget().action = () -> {
+            groupPage[0] = Math.max(0, groupPage[0] - 1);
+            fillStorageGroupBrowser(theme, groupTable, groupPage);
+        };
+        groupControls.add(theme.button("Next groups")).widget().action = () -> {
+            groupPage[0]++;
+            fillStorageGroupBrowser(theme, groupTable, groupPage);
+        };
+        groupControls.add(theme.button("Refresh groups")).widget().action = () -> fillStorageGroupBrowser(theme, groupTable, groupPage);
+
         list.add(theme.label("Historical storage: unloaded and unconfirmed; enable Last Seen Storage."));
         WTable table = list.add(theme.table()).widget();
         int[] page = {0};
@@ -893,6 +983,488 @@ public class StorageESP extends Module {
             fillSightingBrowser(theme, table, page, groups, selectedChunk);
         };
         return list;
+    }
+
+    private static final int ITEM_FINDER_INTERVAL_TICKS = 40;
+    private static final int ITEM_FINDER_MAX_STACKS_PER_SOURCE = 64;
+    private static final long ITEM_FINDER_MAX_AGE_NANOS = 10_000_000_000L;
+
+    private record ItemFinderConfig(String query, ReceivedItemFinder.SourceFilter source, int range, int limit) {}
+
+    private ClientLevel itemFinderLevel;
+    private ItemFinderConfig itemFinderConfig;
+    private ReceivedItemFinder.Snapshot itemFinderSnapshot;
+    private boolean itemFinderRequested;
+    private int itemFinderTicks;
+    private final ReceivedItemJournal itemJournal = new ReceivedItemJournal();
+    private ReceivedItemFinder.Snapshot itemJournalLastSample;
+
+    private ItemFinderConfig currentItemFinderConfig() {
+        return new ItemFinderConfig(itemFinderQuery.get(), itemFinderSource.get(), itemFinderRange.get(), itemFinderLimit.get());
+    }
+
+    private void clearItemFinder() {
+        itemFinderLevel = null;
+        itemFinderConfig = null;
+        itemFinderSnapshot = null;
+        itemFinderRequested = false;
+        itemFinderTicks = 0;
+        clearItemJournal();
+    }
+
+    private void clearItemJournal() {
+        itemJournal.clear();
+        itemJournalLastSample = null;
+    }
+
+    private void tickItemFinder() {
+        if (!itemFinderEnabled.get() || mc.level == null || mc.player == null) {
+            if (itemFinderLevel != null) clearItemFinder();
+            return;
+        }
+        ItemFinderConfig config = currentItemFinderConfig();
+        if (itemFinderLevel != mc.level || !config.equals(itemFinderConfig)) {
+            clearItemFinder();
+            itemFinderLevel = mc.level;
+            itemFinderConfig = config;
+        }
+        tickItemJournal();
+        if (--itemFinderTicks <= 0) {
+            itemFinderRequested = true;
+            itemFinderTicks = ITEM_FINDER_INTERVAL_TICKS;
+        }
+    }
+
+    private void tickItemJournal() {
+        if (!itemJournalEnabled.get()) return;
+        long now = System.nanoTime();
+        long lifetime = itemJournalSeconds.get() * 1_000_000_000L;
+        itemJournal.prune(now, itemJournalLimit.get(), lifetime);
+        ReceivedItemFinder.Snapshot snapshot = itemFinderSnapshot;
+        if (snapshot == null || !ReceivedItemFinder.fresh(snapshot.observedAt(), now, ITEM_FINDER_MAX_AGE_NANOS)) {
+            itemJournal.suspend();
+            return;
+        }
+        if (snapshot == itemJournalLastSample) return;
+        itemJournalLastSample = snapshot;
+        var update = itemJournal.observe(snapshot, itemJournalLimit.get(), lifetime);
+        if (itemJournalAlert.get() && update.newEvents() > 0) {
+            info("%d received-item observation(s) changed. Open the item journal for details.", update.newEvents());
+        }
+    }
+
+    private ReceivedItemFinder.Collector beginItemFinderCapture() {
+        if (!itemFinderEnabled.get() || !itemFinderRequested || itemFinderLevel != mc.level
+            || mc.player == null || !currentItemFinderConfig().equals(itemFinderConfig)) return null;
+        itemFinderRequested = false;
+        Vec3 position = mc.player.position();
+        if (!Double.isFinite(position.x) || !Double.isFinite(position.y) || !Double.isFinite(position.z)) return null;
+        return new ReceivedItemFinder.Collector(itemFinderConfig.query(), itemFinderConfig.source(), itemFinderConfig.limit(),
+            position.x, position.y, position.z, itemFinderConfig.range());
+    }
+
+    private void captureReceivedBlockItems(ReceivedItemFinder.Collector collector, BlockEntity entity) {
+        if (collector == null) return;
+        BlockPos pos = entity.getBlockPos();
+        if (entity instanceof ShelfBlockEntity shelf) {
+            captureReceivedStacks(collector, ReceivedItemFinder.Source.Shelf, pos, shelf.getItems());
+        } else if (entity instanceof CampfireBlockEntity campfire) {
+            captureReceivedStacks(collector, ReceivedItemFinder.Source.Campfire, pos, campfire.getItems());
+        }
+    }
+
+    private static void captureReceivedStacks(ReceivedItemFinder.Collector collector, ReceivedItemFinder.Source source,
+                                              BlockPos pos, Iterable<ItemStack> stacks) {
+        if (!collector.beginSource(source, pos)) return;
+        int visited = 0;
+        for (ItemStack stack : stacks) {
+            if (visited++ >= ITEM_FINDER_MAX_STACKS_PER_SOURCE) {
+                collector.markPartial();
+                break;
+            }
+            offerReceivedStack(collector, source, pos, stack);
+        }
+    }
+
+    private static void offerReceivedStack(ReceivedItemFinder.Collector collector, ReceivedItemFinder.Source source,
+                                           BlockPos pos, ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return;
+        var id = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        if (id == null) return;
+        collector.offer(source, pos, id.toString(), stack.getHoverName().getString(), stack.getCount());
+    }
+
+    private static void captureReceivedEntityItems(ReceivedItemFinder.Collector collector, Entity entity) {
+        if (collector == null || entity.isRemoved()
+            || StorageEntityData.classify(entity, false, true) != StorageEntityData.Kind.FILLED_SHULKER_ITEM) return;
+        ItemStack item = StorageEntityData.displayedItem(entity);
+        ItemContainerContents contents = item.get(DataComponents.CONTAINER);
+        if (contents == null) return;
+        BlockPos pos = entity.blockPosition();
+        var source = ReceivedItemFinder.Source.ShulkerItem;
+        if (!collector.beginSource(source, pos)) return;
+        int visited = 0;
+        for (var stack : contents.nonEmptyItems()) {
+            if (visited++ >= ITEM_FINDER_MAX_STACKS_PER_SOURCE) {
+                collector.markPartial();
+                break;
+            }
+            ItemStack itemStack = stack.withCount(1).create();
+            if (itemStack.isEmpty()) continue;
+            var id = BuiltInRegistries.ITEM.getKey(itemStack.getItem());
+            if (id != null) collector.offer(source, pos, id.toString(), itemStack.getHoverName().getString(), stack.count());
+        }
+    }
+
+    private boolean currentItemFinderSnapshot(ClientLevel level, ReceivedItemFinder.Snapshot snapshot) {
+        return isActive() && itemFinderEnabled.get() && level != null && level == mc.level
+            && level == itemFinderLevel && mc.player != null && snapshot != null
+            && currentItemFinderConfig().equals(itemFinderConfig)
+            && ReceivedItemFinder.fresh(snapshot.observedAt(), System.nanoTime(), ITEM_FINDER_MAX_AGE_NANOS);
+    }
+
+    private void addReceivedItemBrowser(GuiTheme theme, WVerticalList list) {
+        list.add(theme.label("Received item finder: observations may change."));
+        WTable table = list.add(theme.table()).widget();
+        int[] page = {0};
+        var controls = list.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Previous items")).widget().action = () -> {
+            page[0] = Math.max(0, page[0] - 1);
+            fillReceivedItemBrowser(theme, table, page);
+        };
+        controls.add(theme.button("Next items")).widget().action = () -> {
+            page[0]++;
+            fillReceivedItemBrowser(theme, table, page);
+        };
+        controls.add(theme.button("Refresh items")).widget().action = () -> fillReceivedItemBrowser(theme, table, page);
+        fillReceivedItemBrowser(theme, table, page);
+    }
+
+    private void fillReceivedItemBrowser(GuiTheme theme, WTable table, int[] page) {
+        table.clear();
+        ClientLevel level = mc.level;
+        ReceivedItemFinder.Snapshot snapshot = itemFinderSnapshot;
+        if (!currentItemFinderSnapshot(level, snapshot)) {
+            page[0] = 0;
+            table.add(theme.label("Enable Received Item Finder in a world and wait for a sample."));
+            return;
+        }
+        var current = StorageSightingBrowser.page(snapshot.entries(), page[0], 5);
+        page[0] = current.index();
+        String status = current.total() + " matching stacks · " + snapshot.searchedSources() + " sources";
+        if (snapshot.partial()) status += " · partial sample";
+        if (snapshot.omittedMatches() > 0) status += " · " + snapshot.omittedMatches() + " beyond limit";
+        table.add(theme.label(status));
+        table.row();
+        table.add(theme.label("Page " + (current.index() + 1) + "/" + current.pages()
+            + " · observed " + StorageSightingBrowser.age(System.nanoTime() - snapshot.observedAt()) + " ago"));
+        table.row();
+        for (var entry : current.entries()) {
+            table.add(theme.label(entry.itemName() + " ×" + entry.count() + " · " + entry.source().label));
+            table.row();
+            table.add(theme.label(entry.itemId() + " · " + entry.pos().toShortString() + " · "
+                + StorageSightingBrowser.distance(entry.distanceSquared())));
+            table.row();
+            var actions = table.add(theme.horizontalList()).widget();
+            actions.add(theme.button("Copy observed XYZ")).widget().action = () -> copyReceivedItem(level, snapshot, entry);
+            actions.add(theme.button("Save observed waypoint")).widget().action = () -> saveReceivedItem(level, snapshot, entry);
+            table.row();
+        }
+    }
+
+    private void copyReceivedItem(ClientLevel level, ReceivedItemFinder.Snapshot snapshot, ReceivedItemFinder.Entry entry) {
+        if (!currentItemFinderSnapshot(level, snapshot)) {
+            warning("That item observation expired; refresh the list.");
+            return;
+        }
+        BlockPos pos = entry.pos();
+        mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+            + " (" + level.dimension().identifier() + ") - observed item " + entry.itemId());
+        info("Copied the observed item location.");
+    }
+
+    private void saveReceivedItem(ClientLevel level, ReceivedItemFinder.Snapshot snapshot, ReceivedItemFinder.Entry entry) {
+        if (!currentItemFinderSnapshot(level, snapshot)) {
+            warning("That item observation expired; refresh the list.");
+            return;
+        }
+        if (level.dimension() != Level.OVERWORLD && level.dimension() != Level.NETHER && level.dimension() != Level.END) {
+            warning("This dimension is not supported by saved waypoints.");
+            return;
+        }
+        var dimension = PlayerUtils.getDimension();
+        String name = "Observed item";
+        for (Waypoint waypoint : Waypoints.get()) {
+            if (waypoint.dimension.get() == dimension && waypoint.pos.get().equals(entry.pos())
+                && waypoint.name.get().equals(name)) {
+                info("This observed location is already saved.");
+                return;
+            }
+        }
+        var waypoint = new Waypoint.Builder().name(name).pos(entry.pos()).icon("diamond").dimension(dimension).build();
+        waypoint.opposite.set(false);
+        Waypoints.get().add(waypoint);
+        info("Saved the observed item location at %s.", entry.pos().toShortString());
+    }
+
+    private static final class ItemJournalMenu {
+        int page;
+        boolean locations;
+        ReceivedItemJournal.LocationKey location;
+    }
+
+    private void addItemJournalBrowser(GuiTheme theme, WVerticalList list) {
+        list.add(theme.label("Item journal: historical samples; current contents may differ."));
+        WTable table = list.add(theme.table()).widget();
+        var menu = new ItemJournalMenu();
+        var controls = list.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Previous events")).widget().action = () -> {
+            menu.page = Math.max(0, menu.page - 1);
+            fillItemJournalBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Next events")).widget().action = () -> {
+            menu.page++;
+            fillItemJournalBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Events / locations")).widget().action = () -> {
+            menu.locations = !menu.locations;
+            menu.location = null;
+            menu.page = 0;
+            fillItemJournalBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Refresh journal")).widget().action = () -> fillItemJournalBrowser(theme, table, menu);
+        controls.add(theme.button("Copy journal CSV")).widget().action = this::copyItemJournal;
+        var clear = list.add(theme.button("Clear item journal")).widget();
+        clear.action = () -> {
+            if (itemJournalAvailable(mc.level)) itemJournal.clearEvents();
+            menu.page = 0;
+            menu.location = null;
+            fillItemJournalBrowser(theme, table, menu);
+        };
+        fillItemJournalBrowser(theme, table, menu);
+    }
+
+    private boolean itemJournalAvailable(ClientLevel level) {
+        return isActive() && itemFinderEnabled.get() && itemJournalEnabled.get() && level != null
+            && mc.level == level && itemFinderLevel == level && mc.player != null
+            && currentItemFinderConfig().equals(itemFinderConfig);
+    }
+
+    private void fillItemJournalBrowser(GuiTheme theme, WTable table, ItemJournalMenu menu) {
+        table.clear();
+        ClientLevel level = mc.level;
+        if (!itemJournalAvailable(level)) {
+            menu.page = 0;
+            menu.location = null;
+            table.add(theme.label("Enable Received Item Finder and Item Journal in a world."));
+            return;
+        }
+        table.add(theme.label(itemJournal.state().label() + " · " + itemJournal.size() + " retained events"));
+        table.row();
+        table.add(theme.label("Missing sources are not reported as emptied."));
+        table.row();
+        var filter = itemJournalFilter.get();
+        String search = itemJournalSearch.get();
+        if (menu.locations && menu.location == null) {
+            var locations = itemJournal.locations(filter, search);
+            var page = StorageSightingBrowser.page(locations, menu.page, 5);
+            menu.page = page.index();
+            table.add(theme.label("Locations: " + page.total() + " · page " + (page.index() + 1) + "/" + page.pages()));
+            table.row();
+            for (var location : page.entries()) {
+                var key = location.key();
+                table.add(theme.label(key.source().label + " · " + key.pos().toShortString()
+                    + " · " + location.events().size() + " event(s)"));
+                table.row();
+                var open = table.add(theme.button("View location events")).widget();
+                open.action = () -> {
+                    if (!itemJournalAvailable(level)) return;
+                    menu.location = key;
+                    menu.page = 0;
+                    fillItemJournalBrowser(theme, table, menu);
+                };
+                table.row();
+            }
+            return;
+        }
+
+        var events = itemJournal.newestFirst(filter, search);
+        if (menu.location != null) {
+            var key = menu.location;
+            events = events.stream().filter(event -> event.observation().key().source() == key.source()
+                && event.observation().key().pos().equals(key.pos())).toList();
+            var back = table.add(theme.button("Back to journal locations")).widget();
+            back.action = () -> {
+                menu.location = null;
+                menu.page = 0;
+                fillItemJournalBrowser(theme, table, menu);
+            };
+            table.row();
+        }
+        var page = StorageSightingBrowser.page(events, menu.page, 5);
+        menu.page = page.index();
+        table.add(theme.label("Events: " + page.total() + " · page " + (page.index() + 1) + "/" + page.pages()));
+        table.row();
+        long now = System.nanoTime();
+        for (var event : page.entries()) {
+            var observation = event.observation();
+            var key = observation.key();
+            String counts = event.kind() == ReceivedItemJournal.Kind.NewlyObserved
+                ? " · observed " + event.after() : " · " + event.before() + " to " + event.after();
+            table.add(theme.label(event.kind().label + counts + " · " + observation.itemName()));
+            table.row();
+            table.add(theme.label(key.source().label + " · " + key.pos().toShortString() + " · "
+                + StorageSightingBrowser.age(Math.max(0, now - event.observedAt())) + " ago"));
+            table.row();
+            var actions = table.add(theme.horizontalList()).widget();
+            actions.add(theme.button("Copy event XYZ")).widget().action = () -> copyItemJournalEvent(level, event);
+            actions.add(theme.button("Save event waypoint")).widget().action = () -> saveItemJournalEvent(level, event);
+            actions.add(theme.button("Forget event")).widget().action = () -> {
+                if (currentItemJournalEvent(level, event)) itemJournal.remove(event);
+                else warning("That historical observation expired; refresh the journal.");
+                fillItemJournalBrowser(theme, table, menu);
+            };
+            table.row();
+        }
+    }
+
+    private boolean currentItemJournalEvent(ClientLevel level, ReceivedItemJournal.Event event) {
+        if (!itemJournalAvailable(level) || !itemJournal.contains(event)) return false;
+        return ReceivedItemFinder.fresh(event.observedAt(), System.nanoTime(),
+            itemJournalSeconds.get() * 1_000_000_000L);
+    }
+
+    private void copyItemJournalEvent(ClientLevel level, ReceivedItemJournal.Event event) {
+        if (!currentItemJournalEvent(level, event)) {
+            warning("That historical observation expired; refresh the journal.");
+            return;
+        }
+        var key = event.observation().key();
+        BlockPos pos = key.pos();
+        mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+            + " (" + level.dimension().identifier() + ") - historical item observation " + key.itemId());
+        info("Copied the historical item observation.");
+    }
+
+    private void saveItemJournalEvent(ClientLevel level, ReceivedItemJournal.Event event) {
+        if (!currentItemJournalEvent(level, event)) {
+            warning("That historical observation expired; refresh the journal.");
+            return;
+        }
+        if (level.dimension() != Level.OVERWORLD && level.dimension() != Level.NETHER && level.dimension() != Level.END) {
+            warning("This dimension is not supported by saved waypoints.");
+            return;
+        }
+        var dimension = PlayerUtils.getDimension();
+        BlockPos pos = event.observation().key().pos();
+        String name = "Historical item observation";
+        for (Waypoint waypoint : Waypoints.get()) {
+            if (waypoint.dimension.get() == dimension && waypoint.pos.get().equals(pos)
+                && waypoint.name.get().equals(name)) {
+                info("This historical item location is already saved.");
+                return;
+            }
+        }
+        var waypoint = new Waypoint.Builder().name(name).pos(pos).icon("diamond").dimension(dimension).build();
+        waypoint.opposite.set(false);
+        Waypoints.get().add(waypoint);
+        info("Saved the historical observation at %s.", pos.toShortString());
+    }
+
+    private void copyItemJournal() {
+        ClientLevel level = mc.level;
+        if (!itemJournalAvailable(level)) {
+            warning("Enable Received Item Finder and Item Journal in a world.");
+            return;
+        }
+        long now = System.nanoTime();
+        var events = itemJournal.newestFirst(itemJournalFilter.get(), itemJournalSearch.get()).stream()
+            .filter(event -> currentItemJournalEvent(level, event)).toList();
+        if (events.isEmpty()) {
+            warning("No historical item observations match the journal filter.");
+            return;
+        }
+        String csv = ReceivedItemJournalCsv.build(level.dimension().identifier().toString(), events, now);
+        mc.keyboardHandler.setClipboard(csv);
+        info("Copied %d historical item observation(s) as CSV.", events.size());
+    }
+
+    private void fillStorageGroupBrowser(GuiTheme theme, WTable table, int[] page) {
+        table.clear();
+        if (!isActive() || !storageGroups.get() || mc.level == null || mc.player == null || clusterLevel != mc.level) {
+            page[0] = 0;
+            table.add(theme.label("Enable Storage Groups in a world and wait for a scan."));
+            return;
+        }
+        long observedAt = clusterResultTime;
+        long now = System.nanoTime();
+        if (clusterGroups.isEmpty() || !StorageGroupBrowser.isFresh(observedAt, clusterResultTime, now, CLUSTER_MAX_AGE_NANOS)
+            || clusterFilterHash != storageGroupFilter()) {
+            page[0] = 0;
+            table.add(theme.label("No recent groups; return to the world and refresh."));
+            return;
+        }
+        ClientLevel observedLevel = mc.level;
+        Vec3 origin = mc.player.position();
+        var entries = StorageGroupBrowser.nearest(clusterGroups, origin.x, origin.y, origin.z);
+        var current = StorageSightingBrowser.page(entries, page[0], 5);
+        page[0] = current.index();
+        table.add(theme.label((clusterResultTruncated ? "Partial scan · " : "") + current.total()
+            + " groups · page " + (current.index() + 1) + "/" + current.pages()));
+        table.row();
+        for (var entry : current.entries()) {
+            table.add(theme.label(entry.group().blocks() + " observed blocks · "
+                + StorageSightingBrowser.distance(entry.distanceSquared()) + " · seen "
+                + StorageSightingBrowser.age(now - observedAt) + " ago"));
+            table.row();
+            table.add(theme.label("Approximate center: " + entry.center().toShortString()));
+            table.row();
+            var actions = table.add(theme.horizontalList()).widget();
+            actions.add(theme.button("Copy center")).widget().action = () -> copyStorageGroup(entry, observedLevel, observedAt);
+            actions.add(theme.button("Save center")).widget().action = () -> saveStorageGroup(entry, observedLevel, observedAt);
+            table.row();
+        }
+    }
+
+    private boolean currentStorageGroup(StorageGroupBrowser.Entry entry, ClientLevel observedLevel, long observedAt) {
+        return isActive() && storageGroups.get() && mc.player != null && observedLevel != null
+            && observedLevel == mc.level && observedLevel == clusterLevel && clusterFilterHash == storageGroupFilter()
+            && StorageGroupBrowser.canAct(entry, clusterGroups, observedAt, clusterResultTime, System.nanoTime(), CLUSTER_MAX_AGE_NANOS);
+    }
+
+    private void copyStorageGroup(StorageGroupBrowser.Entry entry, ClientLevel level, long observedAt) {
+        if (!currentStorageGroup(entry, level, observedAt)) {
+            warning("That group changed or expired; refresh the groups list.");
+            return;
+        }
+        BlockPos pos = entry.center();
+        mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+            + " (" + level.dimension().identifier() + ") - approximate observed storage group center");
+        info("Copied the approximate group center.");
+    }
+
+    private void saveStorageGroup(StorageGroupBrowser.Entry entry, ClientLevel level, long observedAt) {
+        if (!currentStorageGroup(entry, level, observedAt)) {
+            warning("That group changed or expired; refresh the groups list.");
+            return;
+        }
+        if (level.dimension() != Level.OVERWORLD && level.dimension() != Level.NETHER && level.dimension() != Level.END) {
+            warning("This dimension is not supported by saved waypoints.");
+            return;
+        }
+        var dimension = PlayerUtils.getDimension();
+        BlockPos pos = entry.center();
+        for (Waypoint waypoint : Waypoints.get()) {
+            if (waypoint.dimension.get() == dimension && waypoint.pos.get().equals(pos)
+                && waypoint.name.get().equals("Observed storage group")) {
+                info("This group center is already saved.");
+                return;
+            }
+        }
+        var waypoint = new Waypoint.Builder().name("Observed storage group").pos(pos).icon("diamond").dimension(dimension).build();
+        waypoint.opposite.set(false);
+        Waypoints.get().add(waypoint);
+        info("Saved approximate storage group center at %s.", pos.toShortString());
     }
 
     private void fillSightingBrowser(GuiTheme theme, WTable table, int[] page, boolean[] groups, ChunkPos[] selectedChunk) {
@@ -1049,6 +1621,7 @@ public class StorageESP extends Module {
     @EventHandler
     private void onRender(Render3DEvent event) {
         liveLabels.clear();
+        ReceivedItemFinder.Collector itemCapture = beginItemFinderCapture();
         individualBeamCandidates.clear();
         liveLabelLevel = mc.level;
         clusterCapturing = storageGroups.get() && clusterLevel == mc.level && clusterCaptureRequested && clusterScan == null;
@@ -1065,11 +1638,14 @@ public class StorageESP extends Module {
             if (clusterCapturing && blockStateFallback.get() && blockStates.isPending(chunk)) clusterTruncated = true;
 
             var blockEntities = chunk.getBlockEntities();
+            boolean itemChunkLoaded = itemCapture != null && mc.level.getChunkSource()
+                .getChunk(chunk.getPos().x(), chunk.getPos().z(), ChunkStatus.FULL, false) == chunk;
             for (BlockEntity blockEntity : blockEntities.values()) {
                 if (blockEntity.isRemoved()) continue;
                 BlockPos pos = blockEntity.getBlockPos();
                 BlockState state = chunk.getBlockState(pos);
                 if (!blockEntity.getType().isValid(state)) continue;
+                if (itemChunkLoaded) captureReceivedBlockItems(itemCapture, blockEntity);
                 renderStorageBlock(event, pos, state, blockEntity, storageColor(blockEntity.getType()), interactedBlocks);
             }
 
@@ -1094,8 +1670,9 @@ public class StorageESP extends Module {
 
         finishReceiptSelection();
 
-        if (storageVehicles.get() || shulkerItems.get() || storageDisplays.get()) {
+        if (storageVehicles.get() || shulkerItems.get() || storageDisplays.get() || itemCapture != null) {
             for (Entity entity : mc.level.entitiesForRendering()) {
+                captureReceivedEntityItems(itemCapture, entity);
                 Color color;
                 AABB box;
                 String labelName;
@@ -1144,6 +1721,8 @@ public class StorageESP extends Module {
                 count++;
             }
         }
+
+        if (itemCapture != null) itemFinderSnapshot = itemCapture.finish(System.nanoTime());
 
         if (mesh.isBuilding()) renderStorageMask(event);
 
@@ -1371,6 +1950,14 @@ public class StorageESP extends Module {
         if (showLiveLabels.get()) {
             Supplier<String> detail = receivedItemDetails.get() && blockEntity instanceof ShelfBlockEntity shelf
                 ? () -> StorageItemSummary.shelf(shelf.getItems()) : null;
+            if (receivedItemDetails.get() && blockEntity instanceof CampfireBlockEntity campfire) {
+                boolean showState = receivedStateDetails.get();
+                detail = () -> StorageBlockStateDetails.combine(showState ? StorageBlockStateDetails.describe(state) : null,
+                    StorageItemSummary.items(campfire.getItems()));
+            }
+            if (detail == null && receivedStateDetails.get() && StorageBlockStateDetails.supports(state)) {
+                detail = () -> StorageBlockStateDetails.describe(state);
+            }
             considerLiveLabel(state.getBlock().getName().getString(), detail, x, pos.getY() + 1.15, z, x, y, z, lineColor);
         }
         drawTracer(event, x, y, z);

@@ -13,6 +13,8 @@ public final class ESPProximityWatchTest {
     public static void main(String[] args) {
         quietBaselineAndTransitions();
         noFalseDepartureOnMissingEntity();
+        reloadedIdentityIsRebaselined();
+        duplicateAfterDepartureIsIgnored();
         reportExistingAndBoundHistory();
         verticalAndInvalidData();
         duplicatesAndCapacity();
@@ -20,7 +22,11 @@ public final class ESPProximityWatchTest {
     }
 
     private static ESP.WatchObservation observation(UUID id, double distance, double height) {
-        return new ESP.WatchObservation(id, (int) id.getLeastSignificantBits(), "Player", "player",
+        return observation(id, (int) id.getLeastSignificantBits(), distance, height);
+    }
+
+    private static ESP.WatchObservation observation(UUID id, int entityId, double distance, double height) {
+        return new ESP.WatchObservation(id, entityId, "Player", "player",
             10, 64, -5, distance * distance, height);
     }
 
@@ -67,6 +73,64 @@ public final class ESPProximityWatchTest {
         tracker.observe(observation(A, 2, 0));
         tracker.end();
         check(tracker.historySize() == 0, "reset returns to a quiet baseline");
+    }
+
+    private static void reloadedIdentityIsRebaselined() {
+        ESP.WatchTracker tracker = new ESP.WatchTracker();
+        begin(tracker, 1, false, true, 10);
+        tracker.observe(observation(A, 7, 2, 0));
+        tracker.end();
+        begin(tracker, 2, false, true, 10);
+        tracker.observe(observation(A, 8, 20, 0));
+        tracker.end();
+        check(tracker.count() == 0 && tracker.historySize() == 0,
+            "a reloaded entity outside the boundary does not create a departure");
+
+        begin(tracker, 3, false, true, 10);
+        tracker.observe(observation(A, 8, 2, 0));
+        tracker.end();
+        check(tracker.count() == 1 && tracker.arrivals() == 1,
+            "a later entry is still observed");
+        tracker.clearHistory();
+        begin(tracker, 4, false, true, 10);
+        tracker.observe(observation(A, 9, 3, 0));
+        tracker.end();
+        check(tracker.count() == 1 && tracker.arrivals() == 0 && tracker.historySize() == 0,
+            "a replacement inside the boundary is tracked without an invented arrival");
+        begin(tracker, 5, false, true, 10);
+        tracker.observe(observation(A, 9, 20, 0));
+        tracker.end();
+        check(tracker.count() == 0 && tracker.latest().transition() == ESP.WatchTransition.Departed,
+            "the replacement can produce a real departure in a later sample");
+
+        tracker.clear();
+        begin(tracker, 6, false, true, 10);
+        tracker.observe(observation(A, 7, 2, 0));
+        tracker.end();
+        begin(tracker, 7, false, true, 10);
+        tracker.observe(observation(A, 8, 12, 0));
+        tracker.end();
+        check(tracker.count() == 0 && tracker.historySize() == 0,
+            "a replacement in the exit buffer must satisfy the entry boundary again");
+    }
+
+    private static void duplicateAfterDepartureIsIgnored() {
+        ESP.WatchTracker tracker = new ESP.WatchTracker();
+        begin(tracker, 1, false, true, 10);
+        tracker.observe(observation(A, 2, 0));
+        tracker.end();
+        begin(tracker, 2, false, true, 10);
+        tracker.observe(observation(A, 20, 0));
+        tracker.observe(observation(A, 2, 0));
+        tracker.end();
+        check(tracker.count() == 0 && tracker.arrivals() == 0 && tracker.historySize() == 1
+            && tracker.latest().transition() == ESP.WatchTransition.Departed,
+            "a duplicate after departure cannot create a second transition in the same sample");
+        begin(tracker, 3, false, true, 10);
+        tracker.observe(observation(A, 2, 0));
+        tracker.end();
+        check(tracker.count() == 1 && tracker.arrivals() == 1,
+            "the next sample can observe a new arrival");
     }
 
     private static void reportExistingAndBoundHistory() {
