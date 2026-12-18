@@ -21,6 +21,8 @@ public class OutlineUniforms {
         .putFloat()
         .putInt()
         .putFloat()
+        .putInt()
+        .align(16)
         .get();
 
     private static final DynamicGpuDataStorage<Data> STORAGE = new DynamicGpuDataStorageMapped<>("Project U - Outline UBO", UNIFORM_SIZE, GpuBuffer.USAGE_UNIFORM, 16);
@@ -30,18 +32,23 @@ public class OutlineUniforms {
     }
 
     public static GpuBufferSlice write(int width, float fillOpacity, int shapeMode, float glowMultiplier) {
-        return STORAGE.writeData(new Data(width, fillOpacity, shapeMode, glowMultiplier));
+        return write(width, fillOpacity, shapeMode, glowMultiplier, width);
+    }
+
+    public static GpuBufferSlice write(int width, float fillOpacity, int shapeMode, float glowMultiplier, int coreWidth) {
+        return STORAGE.writeData(new Data(width, fillOpacity, shapeMode, glowMultiplier, coreWidth));
     }
 
     private record Data(int width, float fillOpacity, int shapeMode,
-                        float glowMultiplier) implements DynamicGpuDataStorage.DynamicGpuData {
+                        float glowMultiplier, int coreWidth) implements DynamicGpuDataStorage.DynamicGpuData {
         @Override
         public void write(@NonNull ByteBuffer buffer) {
             Std140Builder.intoBuffer(buffer)
                 .putInt(width)
                 .putFloat(fillOpacity)
                 .putInt(shapeMode)
-                .putFloat(glowMultiplier);
+                .putFloat(glowMultiplier)
+                .putInt(coreWidth);
         }
     }
 }

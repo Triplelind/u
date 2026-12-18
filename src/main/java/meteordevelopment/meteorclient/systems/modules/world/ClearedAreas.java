@@ -277,6 +277,31 @@ public final class ClearedAreas extends Module {
         };
     }
 
+    /** Current measured floors for correlation. Missing/unloaded terrain is not evidence. */
+    List<BlockPos> currentFloorClues(ClientLevel expected) {
+        if (!ready() || expected != level) return List.of();
+        List<BlockPos> floors = new ArrayList<>();
+        for (var entry : results.entrySet()) {
+            ChunkPos pos = entry.getKey();
+            LevelChunk scanned = observed.get(pos);
+            if (scanned == null || level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false) != scanned) continue;
+            for (var floor : entry.getValue().floors()) floors.add(ClearedAreaDetector.position(pos, floor));
+            var patch = entry.getValue().stonePatch();
+            if (patch != null) {
+                int x = pos.getMinBlockX() + patch.x(), z = pos.getMinBlockZ() + patch.z();
+                int maxX = x + patch.width() - 1, maxZ = z + patch.depth() - 1;
+                boolean complete = true;
+                for (int cz = z >> 4; cz <= (maxZ >> 4); cz++) for (int cx = x >> 4; cx <= (maxX >> 4); cx++) {
+                    ChunkPos covered = new ChunkPos(cx, cz);
+                    LevelChunk neighbor = observed.get(covered);
+                    if (neighbor == null || level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false) != neighbor) complete = false;
+                }
+                if (complete) floors.add(new BlockPos(x + patch.width() / 2, patch.y() + 1, z + patch.depth() / 2));
+            }
+        }
+        return List.copyOf(floors);
+    }
+
     private boolean ready() { return isActive() && mc.player != null && level != null && level == mc.level; }
     @Override public String getInfoString() { return ready() ? clues.size() + " clues" : null; }
 

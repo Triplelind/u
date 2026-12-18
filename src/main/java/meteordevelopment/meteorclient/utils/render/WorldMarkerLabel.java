@@ -44,6 +44,11 @@ public final class WorldMarkerLabel {
         }
 
         public void add(Vector3d point, String value, Color color, WorldMarkerLabelLayout layout, boolean screenSpace) {
+            add(point, value, null, color, layout, screenSpace);
+        }
+
+        /** Tries shorter text at the same anchor if the full label cannot be placed. */
+        public void add(Vector3d point, String value, String compact, Color color, WorldMarkerLabelLayout layout, boolean screenSpace) {
             if (color.a == 0) return;
             if (screenSpace) NametagUtils.scale = 1;
             else if (!NametagUtils.to2D(point, 1, false)) return;
@@ -51,6 +56,12 @@ public final class WorldMarkerLabel {
             double scale = NametagUtils.scale;
             if (!(scale > 0) || !Double.isFinite(scale)) return;
 
+            if (!tryAdd(point, value, color, layout, scale) && compact != null && !compact.equals(value)) {
+                tryAdd(point, compact, color, layout, scale);
+            }
+        }
+
+        private boolean tryAdd(Vector3d point, String value, Color color, WorldMarkerLabelLayout layout, double scale) {
             String rendered = fit(value, text, Math.max(1, mc.getWindow().getWidth() / (2 * scale) - 6));
             double width = text.getWidth(rendered, true), height = text.getHeight(true);
             double left = point.x - (width / 2 + 3) * scale;
@@ -58,11 +69,17 @@ public final class WorldMarkerLabel {
             double top = point.y - (height + 4) * scale;
             double bottom = point.y - scale;
             double screenWidth = mc.getWindow().getWidth(), screenHeight = mc.getWindow().getHeight();
-            if (right < 0 || left > screenWidth || bottom < 0 || top > screenHeight) return;
+            if (right < 0 || left > screenWidth || bottom < 0 || top > screenHeight) return false;
             double topInset = 18 * mc.getWindow().getGuiScale(), bottomInset = 40 * mc.getWindow().getGuiScale();
             var rect = layout.tryPlaceNear(point.x, bottom, (width + 6) * scale, (height + 3) * scale,
                 screenWidth, screenHeight, topInset, bottomInset);
-            if (rect != null) labels.add(new Label(rendered, new Color(color), point.x, point.y, scale, rect, bottom, screenHeight, bottomInset));
+            if (rect == null) return false;
+            labels.add(new Label(rendered, new Color(color), point.x, point.y, scale, rect, bottom, screenHeight, bottomInset));
+            return true;
+        }
+
+        public int size() {
+            return labels.size();
         }
 
         public void end(GuiGraphicsExtractor graphics) {

@@ -20,6 +20,8 @@ import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.ItemTags;
@@ -29,6 +31,8 @@ import net.minecraft.world.item.ShearsItem;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 
 import java.util.List;
 import java.util.function.Predicate;
@@ -117,36 +121,59 @@ public class AutoTool extends Module {
     );
 
     private boolean wasPressed;
-    private boolean shouldSwitch;
+    private PendingSwitch pendingSwitch;
     private int ticks;
-    private int bestSlot;
+
+    private record PendingSwitch(ClientLevel level, BlockPos pos, BlockState state, int fromSlot, int toSlot) {}
 
     public AutoTool() {
         super(Categories.Player, "auto-tool", "Automatically switches to the most effective tool when performing an action.");
     }
 
+    @Override
+    public void onDeactivate() {
+        pendingSwitch = null;
+        wasPressed = false;
+    }
+
     @EventHandler
     private void onTick(TickEvent.Post event) {
-        if (Modules.get().isActive(InfinityMiner.class)) return;
+        if (Modules.get().isActive(InfinityMiner.class)) {
+            pendingSwitch = null;
+            return;
+        }
 
-        if (switchBack.get() && !mc.options.keyAttack.isDown() && wasPressed && InvUtils.previousSlot != -1) {
+        boolean pressed = mc.options.keyAttack.isDown();
+        if (!pressed) pendingSwitch = null;
+
+        if (switchBack.get() && !pressed && wasPressed && InvUtils.previousSlot != -1) {
             InvUtils.swapBack();
             wasPressed = false;
             return;
         }
 
-        if (ticks <= 0 && shouldSwitch && bestSlot != -1) {
-            InvUtils.swap(bestSlot, switchBack.get());
-            shouldSwitch = false;
-        } else {
-            ticks--;
+        var request = pendingSwitch;
+        if (request != null) {
+            if (mc.level != request.level() || mc.player == null || mc.player.isCreative() || mc.gui.screen() != null
+                || mc.player.getInventory().getSelectedSlot() != request.fromSlot()
+                || !(mc.hitResult instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK
+                || !hit.getBlockPos().equals(request.pos())) {
+                pendingSwitch = null;
+            } else if (ticks-- <= 0) {
+                pendingSwitch = null;
+                if (mc.level.getBlockState(request.pos()) == request.state()) {
+                    ItemStack candidate = mc.player.getInventory().getItem(request.toSlot());
+                    if (allowsTool(candidate) && score(candidate, request.state()) >= 0) InvUtils.swap(request.toSlot(), switchBack.get());
+                }
+            }
         }
 
-        wasPressed = mc.options.keyAttack.isDown();
+        wasPressed = pressed;
     }
 
     @EventHandler(priority = EventPriority.HIGH)
     private void onStartBreakingBlock(StartBreakingBlockEvent event) {
+        if (pendingSwitch != null && !pendingSwitch.pos().equals(event.blockPos)) pendingSwitch = null;
         if (Modules.get().isActive(InfinityMiner.class)) return;
         if (mc.player.isCreative()) return;
 
@@ -158,15 +185,14 @@ public class AutoTool extends Module {
         ItemStack currentStack = mc.player.getMainHandItem();
 
         double bestScore = -1;
-        bestSlot = -1;
+        int bestSlot = -1;
 
         for (int i = 0; i < 9; i++) {
             ItemStack itemStack = mc.player.getInventory().getItem(i);
 
-            boolean itemInList = (listMode.get() == ListMode.Whitelist ? whitelist.get() : blacklist.get()).contains(itemStack.getItem());
-            if (!listMode.get().allows(itemInList)) continue;
+            if (!allowsTool(itemStack)) continue;
 
-            double score = getScore(itemStack, blockState, silkTouchForEnderChest.get(), fortuneForOresCrops.get(), prefer.get(), itemStack2 -> !shouldStopUsing(itemStack2));
+            double score = score(itemStack, blockState);
             if (score < 0) continue;
 
             if (score > bestScore) {
@@ -175,20 +201,34 @@ public class AutoTool extends Module {
             }
         }
 
-        if ((bestSlot != -1 && (bestScore > getScore(currentStack, blockState, silkTouchForEnderChest.get(), fortuneForOresCrops.get(), prefer.get(), itemStack -> !shouldStopUsing(itemStack))) || shouldStopUsing(currentStack) || !isTool(currentStack))) {
-            ticks = switchDelay.get();
+        if (bestSlot != -1 && (bestScore > score(currentStack, blockState) || shouldStopUsing(currentStack) || !isTool(currentStack))) {
+            if (pendingSwitch == null || pendingSwitch.level() != mc.level || pendingSwitch.state() != blockState
+                || pendingSwitch.fromSlot() != mc.player.getInventory().getSelectedSlot() || pendingSwitch.toSlot() != bestSlot) {
+                ticks = switchDelay.get();
+            }
 
-            if (ticks == 0) InvUtils.swap(bestSlot, true);
-            else shouldSwitch = true;
-        }
+            if (switchDelay.get() <= 0) {
+                pendingSwitch = null;
+                InvUtils.swap(bestSlot, true);
+            } else pendingSwitch = new PendingSwitch(mc.level, event.blockPos.immutable(), blockState,
+                mc.player.getInventory().getSelectedSlot(), bestSlot);
+        } else pendingSwitch = null;
 
         // Anti break
         currentStack = mc.player.getMainHandItem();
 
         if (shouldStopUsing(currentStack) && isTool(currentStack)) {
-            mc.options.keyAttack.setDown(false);
+            if (pendingSwitch == null) mc.options.keyAttack.setDown(false);
             event.cancel();
         }
+    }
+
+    private boolean allowsTool(ItemStack stack) {
+        return listMode.get().allows((listMode.get() == ListMode.Whitelist ? whitelist.get() : blacklist.get()).contains(stack.getItem()));
+    }
+
+    private double score(ItemStack stack, BlockState state) {
+        return getScore(stack, state, silkTouchForEnderChest.get(), fortuneForOresCrops.get(), prefer.get(), item -> !shouldStopUsing(item));
     }
 
     private boolean shouldStopUsing(ItemStack itemStack) {

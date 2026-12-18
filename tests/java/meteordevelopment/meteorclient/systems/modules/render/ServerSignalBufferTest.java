@@ -53,6 +53,21 @@ public final class ServerSignalBufferTest {
         check(blockActions.signals().size() == 1 && blockActions.signals().iterator().next().label().equals("Lid closed"),
             "Replacement receives a fresh lifetime");
 
+        ServerSignalBuffer loaded = ServerSignalBuffer.latestPerPosition(2);
+        ServerSignalBuffer unloaded = ServerSignalBuffer.latestPerPosition(2);
+        loaded.add("Loaded update", 1.5, 2.5, 3.5, 10);
+        loaded.add("Other loaded update", 2.5, 2.5, 3.5, 11);
+        unloaded.add("Reported while unloaded", 1.5, 2.5, 3.5, 12);
+        loaded.removeAt(1.5, 2.5, 3.5);
+        check(loaded.signals().size() == 1 && unloaded.signals().size() == 1,
+            "transition removes only the prior marker at that position");
+        unloaded.add("New report", 1.5, 2.5, 3.5, 20);
+        check(unloaded.signals().size() == 1 && unloaded.signals().iterator().next().label().equals("New report"),
+            "repeated unloaded reports update the same position");
+        unloaded.expire(30, 10);
+        check(unloaded.signals().isEmpty() && loaded.signals().size() == 1,
+            "unloaded report lifetime is independent from loaded updates");
+
         sounds.add("Different sound", 1, 0, 0, 1);
         check(sounds.signals().size() == 2, "Different sounds at the same position stay distinct");
 

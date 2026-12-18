@@ -7,6 +7,8 @@ package meteordevelopment.meteorclient.systems.modules.render;
 
 import meteordevelopment.meteorclient.events.entity.player.InteractBlockEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
+import meteordevelopment.meteorclient.events.meteor.KeyInputEvent;
+import meteordevelopment.meteorclient.events.meteor.MouseClickEvent;
 import meteordevelopment.meteorclient.events.packets.ServerBlockActionEvent;
 import meteordevelopment.meteorclient.events.packets.ServerStorageDataEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
@@ -19,6 +21,7 @@ import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
 import meteordevelopment.meteorclient.gui.widgets.containers.WVerticalList;
+import meteordevelopment.meteorclient.gui.widgets.containers.WTable;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.renderer.MeshBuilder;
 import meteordevelopment.meteorclient.renderer.MeshRenderer;
@@ -27,10 +30,14 @@ import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
+import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
+import meteordevelopment.meteorclient.utils.misc.input.KeyAction;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.render.MeshBuilderVertexConsumerProvider;
+import meteordevelopment.meteorclient.utils.render.NametagUtils;
 import meteordevelopment.meteorclient.utils.render.RenderUtils;
 import meteordevelopment.meteorclient.utils.render.SimpleBlockRenderer;
 import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
@@ -51,6 +58,7 @@ import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -61,18 +69,27 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
+import net.minecraft.world.level.Level;
 import org.joml.Vector3d;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public class StorageESP extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgOpened = settings.createGroup("Opened Rendering");
     private final SettingGroup sgReceipt = settings.createGroup("Marker Receipts");
     private final SettingGroup sgSightings = settings.createGroup("Storage Sightings");
+    private final SettingGroup sgClusters = settings.createGroup("Storage Groups");
+    private final SettingGroup sgBeams = settings.createGroup("Storage Beams");
     private static final int STORAGE_SCAN_BUDGET = 8192;
+    private static final int CLUSTER_LIMIT = 2048;
+    private static final int CLUSTER_SCAN_BUDGET = 16384;
+    private static final long CLUSTER_MAX_AGE_NANOS = 10_000_000_000L;
     private final OpenedStorageHistory openedStorage = new OpenedStorageHistory();
     private ClientLevel scanLevel;
     private boolean seedStorageScan = true;
@@ -87,17 +104,80 @@ public class StorageESP extends Module {
     private final WorldMarkerLabelLayout sightingLayout = new WorldMarkerLabelLayout();
     private final WorldMarkerLabel.CondensedBatch sightingLabels = new WorldMarkerLabel.CondensedBatch();
     private final Vector3d sightingLabelPos = new Vector3d();
+    private final StorageLiveLabels liveLabels = new StorageLiveLabels();
+    private final WorldMarkerLabel.CondensedBatch liveLabelBatch = new WorldMarkerLabel.CondensedBatch();
+    private final WorldMarkerLabelLayout liveLabelLayout = new WorldMarkerLabelLayout();
+    private final Vector3d liveLabelPos = new Vector3d();
+    private ClientLevel liveLabelLevel;
     private ClientLevel sightingLevel;
     private ClientLevel receiptLevel;
     private boolean receiptLocked;
+    private boolean waypointRequested;
     private Vec3 receiptRayStart, receiptRayEnd;
     private BlockPos receiptCandidate;
     private double receiptDistance;
+    private final Set<BlockPos> clusterSnapshot = new LinkedHashSet<>();
+    private final WorldMarkerLabel.CondensedBatch clusterLabels = new WorldMarkerLabel.CondensedBatch();
+    private final WorldMarkerLabelLayout clusterLayout = new WorldMarkerLabelLayout();
+    private final Vector3d clusterLabelPos = new Vector3d();
+    private final Vector3d clusterProjection = new Vector3d();
+    private final Color groupBeamFade = new Color();
+    private final Color groupBeamEdge = new Color();
+    private final StorageIndividualBeams individualBeamCandidates = new StorageIndividualBeams(16);
+    private ClientLevel clusterLevel;
+    private StorageClusters.Scan clusterScan;
+    private List<StorageClusters.Group> clusterGroups = List.of();
+    private boolean clusterCaptureRequested, clusterCapturing, clusterTruncated, clusterScanTruncated, clusterResultTruncated;
+    private int clusterRefreshTicks, clusterFilterHash;
+    private long clusterScanTime, clusterResultTime;
+
+    private final Setting<Boolean> storageGroups = sgClusters.add(new BoolSetting.Builder()
+        .name("storage-groups")
+        .description("Group nearby selected storage blocks from loaded client data.")
+        .defaultValue(false).onChanged(_ -> clearStorageGroups()).build());
+
+    private final Setting<Integer> groupRadius = sgClusters.add(new IntSetting.Builder()
+        .name("group-radius").description("Maximum distance between linked storage blocks.")
+        .defaultValue(8).range(1, 16).sliderRange(1, 16).visible(storageGroups::get)
+        .onChanged(_ -> clearStorageGroups()).build());
+
+    private final Setting<Integer> groupMinimum = sgClusters.add(new IntSetting.Builder()
+        .name("group-minimum-blocks").description("Minimum observed block count for a group.")
+        .defaultValue(3).range(2, 32).sliderRange(2, 32).visible(storageGroups::get)
+        .onChanged(_ -> clearStorageGroups()).build());
+
+    private final Setting<SettingColor> groupColor = sgClusters.add(new ColorSetting.Builder()
+        .name("group-color").description("Color of observed storage group labels.")
+        .defaultValue(new SettingColor(95, 225, 255, 230)).visible(storageGroups::get).build());
+
+    private final Setting<Boolean> groupBeams = sgClusters.add(new BoolSetting.Builder()
+        .name("group-beams").description("Draw a fading vertical marker at each recently observed storage group.")
+        .defaultValue(false).visible(storageGroups::get).build());
+
+    private final Setting<Integer> groupBeamHeight = sgClusters.add(new IntSetting.Builder()
+        .name("group-beam-height").description("Maximum height of group markers in blocks.")
+        .defaultValue(24).range(2, 128).sliderRange(2, 64)
+        .visible(() -> storageGroups.get() && groupBeams.get()).build());
+
+    private final Setting<Boolean> individualBeams = sgBeams.add(new BoolSetting.Builder()
+        .name("individual-beams").description("Mark the nearest 16 currently observed storage blocks, including isolated ones.")
+        .defaultValue(false).build());
+
+    private final Setting<Integer> individualBeamHeight = sgBeams.add(new IntSetting.Builder()
+        .name("individual-beam-height").description("Maximum height of individual storage markers in blocks.")
+        .defaultValue(24).range(2, 128).sliderRange(2, 64).visible(individualBeams::get).build());
 
     private final Setting<Keybind> inspectMarker = sgReceipt.add(new KeybindSetting.Builder()
         .name("inspect-marker")
         .description("Hold while aiming at a storage block marker to pin its receipt. Hold again away from a marker to review the last pin.")
         .onChanged(_ -> clearReceipt())
+        .build()
+    );
+
+    private final Setting<Keybind> saveAimedMarker = sgReceipt.add(new KeybindSetting.Builder()
+        .name("save-aimed-marker")
+        .description("Press while aiming at a storage block marker to save it as a waypoint.")
+        .onChanged(_ -> waypointRequested = false)
         .build()
     );
 
@@ -120,6 +200,22 @@ public class StorageESP extends Module {
         .name("sighting-seconds")
         .description("How long to keep a last-seen storage location, up to 512 locations.")
         .defaultValue(120).range(1, 900).sliderRange(1, 300).visible(storageSightings::get).build());
+
+    private final Setting<StorageSightingBrowser.Category> sightingBrowserCategory = sgSightings.add(new EnumSetting.Builder<StorageSightingBrowser.Category>()
+        .name("browser-storage-type").description("Filter the historical sightings browser by storage type.")
+        .defaultValue(StorageSightingBrowser.Category.All).visible(storageSightings::get).build());
+
+    private final Setting<StorageSightingBrowser.Order> sightingBrowserOrder = sgSightings.add(new EnumSetting.Builder<StorageSightingBrowser.Order>()
+        .name("browser-order").description("Order historical storage locations or chunks in the browser.")
+        .defaultValue(StorageSightingBrowser.Order.Nearest).visible(storageSightings::get).build());
+
+    private final Setting<String> sightingBrowserSearch = sgSightings.add(new StringSetting.Builder()
+        .name("browser-search").description("Filter historical locations by type or coordinates; refresh the browser after editing.")
+        .defaultValue("").visible(storageSightings::get).build());
+
+    private final Setting<Integer> sightingBrowserRange = sgSightings.add(new IntSetting.Builder()
+        .name("browser-range").description("Maximum 3D distance to historical sightings; zero shows all.")
+        .defaultValue(0).range(0, 30000).sliderRange(0, 2048).visible(storageSightings::get).build());
 
     private final Setting<Boolean> showSightingLabels = sgSightings.add(new BoolSetting.Builder()
         .name("sighting-labels").description("Show the storage type and time since it was last seen.")
@@ -149,6 +245,21 @@ public class StorageESP extends Module {
         .defaultValue(false)
         .build()
     );
+
+    private final Setting<Boolean> showLiveLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("live-storage-labels")
+        .description("Show the type and distance of nearby visible storage markers.")
+        .defaultValue(false).onChanged(enabled -> { if (!enabled) clearLiveLabels(); }).build());
+
+    private final Setting<Integer> liveLabelLimit = sgGeneral.add(new IntSetting.Builder()
+        .name("live-label-limit")
+        .description("Maximum nearby storage labels; crowded labels may be hidden.")
+        .defaultValue(16).range(1, 64).sliderRange(1, 64).visible(showLiveLabels::get).build());
+
+    private final Setting<Boolean> receivedItemDetails = sgGeneral.add(new BoolSetting.Builder()
+        .name("received-item-details")
+        .description("Show received shelf items and shulker item contents in live labels when available.")
+        .defaultValue(true).visible(showLiveLabels::get).build());
 
     private final Setting<Boolean> storageVehicles = sgGeneral.add(new BoolSetting.Builder()
         .name("storage-vehicles")
@@ -240,6 +351,24 @@ public class StorageESP extends Module {
         .build()
     );
 
+    public final Setting<Boolean> softGlow = sgGeneral.add(new BoolSetting.Builder()
+        .name("soft-glow").description("Add a soft halo around shader outlines.")
+        .defaultValue(true).visible(() -> mode.get() == Mode.Shader).build());
+
+    public final Setting<Integer> glowRadius = sgGeneral.add(new IntSetting.Builder()
+        .name("glow-radius").description("Width of the soft halo in pixels.")
+        .defaultValue(6).range(1, 12).sliderRange(1, 12)
+        .visible(() -> mode.get() == Mode.Shader && softGlow.get()).build());
+
+    private final Setting<Boolean> glowPulse = sgGeneral.add(new BoolSetting.Builder()
+        .name("glow-pulse").description("Gently pulse the halo while keeping the outline steady.")
+        .defaultValue(false).visible(() -> mode.get() == Mode.Shader && softGlow.get()).build());
+
+    private final Setting<Double> glowPulseSpeed = sgGeneral.add(new DoubleSetting.Builder()
+        .name("glow-pulse-speed").description("Halo pulse cycles per second.")
+        .defaultValue(0.6).range(0.25, 3).sliderRange(0.25, 3)
+        .visible(() -> mode.get() == Mode.Shader && softGlow.get() && glowPulse.get()).build());
+
     public final Setting<Integer> outlineWidth = sgGeneral.add(new IntSetting.Builder()
         .name("width")
         .description("The width of the shader outline.")
@@ -252,7 +381,7 @@ public class StorageESP extends Module {
 
     public final Setting<Double> glowMultiplier = sgGeneral.add(new DoubleSetting.Builder()
         .name("glow-multiplier")
-        .description("Multiplier for glow effect")
+        .description("Controls the halo strength in Shader mode.")
         .visible(() -> mode.get() == Mode.Shader)
         .decimalPlaces(3)
         .defaultValue(3.5)
@@ -366,6 +495,8 @@ public class StorageESP extends Module {
         clearPacketReports();
         clearReceipt();
         clearSightings();
+        clearLiveLabels();
+        clearStorageGroups();
     }
 
     @EventHandler
@@ -375,6 +506,8 @@ public class StorageESP extends Module {
         clearPacketReports();
         clearReceipt();
         clearSightings();
+        clearLiveLabels();
+        clearStorageGroups();
     }
 
     public boolean wantsPacketReports() { return isActive() && packetReportMarkers.get(); }
@@ -506,6 +639,7 @@ public class StorageESP extends Module {
     private void onTick(TickEvent.Post event) {
         if (mc.level == null) return;
         syncReceiptLevel();
+        tickStorageGroups();
         if (storageSightings.get()) {
             syncSightings();
             sightings.expire(System.nanoTime(), sightingSeconds.get() * 1_000_000_000L);
@@ -522,6 +656,36 @@ public class StorageESP extends Module {
         var chunks = mc.level.getChunkSource();
         blockStates.tick(STORAGE_SCAN_BUDGET, pos -> chunks.getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false));
         updateReceipt();
+    }
+
+    private void clearStorageGroups() {
+        clusterSnapshot.clear();
+        clusterScan = null;
+        clusterGroups = List.of();
+        clusterLevel = null;
+        clusterCaptureRequested = clusterCapturing = clusterTruncated = clusterScanTruncated = clusterResultTruncated = false;
+        clusterRefreshTicks = clusterFilterHash = 0;
+        clusterScanTime = clusterResultTime = 0;
+    }
+
+    private void tickStorageGroups() {
+        if (!storageGroups.get()) return;
+        int filter = Objects.hash(storageBlocks.get(), shelves.get(), hideOpened.get(), blockStateFallback.get(), groupRadius.get(), groupMinimum.get());
+        if (clusterLevel != mc.level || clusterFilterHash != filter) {
+            clearStorageGroups();
+            clusterLevel = mc.level;
+            clusterFilterHash = filter;
+        }
+        if (clusterScan != null) {
+            clusterScan.advance(CLUSTER_SCAN_BUDGET);
+            if (clusterScan.done()) {
+                clusterGroups = clusterScan.groups();
+                clusterResultTime = clusterScanTime;
+                clusterResultTruncated = clusterScanTruncated;
+                clusterScan = null;
+                clusterRefreshTicks = 20;
+            }
+        } else if (!clusterCaptureRequested && --clusterRefreshTicks <= 0) clusterCaptureRequested = true;
     }
 
     private Set<BlockPos> openedBlocks() {
@@ -546,6 +710,7 @@ public class StorageESP extends Module {
         receipt.clear();
         receiptLevel = null;
         receiptLocked = false;
+        waypointRequested = false;
         receiptRayStart = null;
         receiptRayEnd = null;
         receiptCandidate = null;
@@ -559,6 +724,22 @@ public class StorageESP extends Module {
 
     private boolean inspecting() {
         return mc.level != null && mc.gui.screen() == null && !mc.gui.hud.isHidden() && inspectMarker.get().isPressed();
+    }
+
+    @EventHandler
+    private void onWaypointKey(KeyInputEvent event) {
+        if (event.action == KeyAction.Press && saveAimedMarker.get().matches(event.input)) requestAimedWaypoint();
+    }
+
+    @EventHandler
+    private void onWaypointMouse(MouseClickEvent event) {
+        if (event.action == KeyAction.Press && saveAimedMarker.get().matches(event.input)) requestAimedWaypoint();
+    }
+
+    private void requestAimedWaypoint() {
+        if (mc.level == null || mc.player == null || mc.gui.screen() != null || mc.gui.hud.isHidden()) return;
+        syncReceiptLevel();
+        waypointRequested = true;
     }
 
     private LevelChunk loadedChunkAt(BlockPos pos) {
@@ -595,11 +776,12 @@ public class StorageESP extends Module {
 
     private void beginReceiptSelection() {
         syncReceiptLevel();
-        if (!inspecting()) {
+        if (waypointRequested && (mc.player == null || mc.gui.screen() != null || mc.gui.hud.isHidden())) waypointRequested = false;
+        if (!inspecting() && !waypointRequested) {
             receiptLocked = false;
             return;
         }
-        if (receiptLocked) return;
+        if (receiptLocked && !waypointRequested) return;
         var camera = mc.gameRenderer.mainCamera();
         receiptRayStart = camera.position();
         receiptRayEnd = receiptRayStart.add(Vec3.directionFromRotation(camera.xRot(), camera.yRot()).scale(4_096));
@@ -618,14 +800,20 @@ public class StorageESP extends Module {
     }
 
     private void finishReceiptSelection() {
-        if (receiptCandidate != null) {
-            receipt.select(receiptCandidate);
+        boolean requested = waypointRequested;
+        waypointRequested = false;
+        boolean selected = receipt.selectIfPresent(receiptCandidate);
+        if (selected) {
             receiptLocked = true;
             updateReceipt();
         }
         receiptRayStart = null;
         receiptRayEnd = null;
         receiptCandidate = null;
+        if (requested) {
+            if (selected) saveSelectedMarker();
+            else warning("Aim at a storage block marker to save it.");
+        }
     }
 
     @EventHandler
@@ -638,6 +826,8 @@ public class StorageESP extends Module {
         if (current == null) lines.add("Aim at a storage block marker to inspect it.");
         else {
             lines.add(current.status().label);
+            lines.add(saveAimedMarker.get().isSet() ? "Press " + saveAimedMarker.get() + " to save an aimed block marker."
+                : "Save waypoint in Storage ESP settings.");
             if (expertReceipt.get()) {
                 lines.add(receipt.pos().toShortString());
                 long now = reportTime();
@@ -677,7 +867,167 @@ public class StorageESP extends Module {
 
         clear.action = openedStorage::clear;
 
+        WButton save = list.add(theme.button("Save Selected Marker as Waypoint")).expandX().widget();
+        save.action = this::saveSelectedMarker;
+
+        list.add(theme.label("Historical storage: unloaded and unconfirmed; enable Last Seen Storage."));
+        WTable table = list.add(theme.table()).widget();
+        int[] page = {0};
+        boolean[] groups = {false};
+        ChunkPos[] selectedChunk = {null};
+        fillSightingBrowser(theme, table, page, groups, selectedChunk);
+        var controls = list.add(theme.horizontalList()).widget();
+        var previous = controls.add(theme.button("Previous")).widget();
+        previous.action = () -> { page[0] = Math.max(0, page[0] - 1); fillSightingBrowser(theme, table, page, groups, selectedChunk); };
+        var next = controls.add(theme.button("Next")).widget();
+        next.action = () -> { page[0]++; fillSightingBrowser(theme, table, page, groups, selectedChunk); };
+        var switchView = controls.add(theme.button("Locations / chunks")).widget();
+        switchView.action = () -> { groups[0] = !groups[0]; selectedChunk[0] = null; page[0] = 0; fillSightingBrowser(theme, table, page, groups, selectedChunk); };
+        var refresh = controls.add(theme.button("Refresh sightings")).widget();
+        refresh.action = () -> fillSightingBrowser(theme, table, page, groups, selectedChunk);
+        var clearSightings = list.add(theme.button("Clear historical storage")).expandX().widget();
+        clearSightings.action = () -> {
+            if (sightingLevel != null && sightingLevel == mc.level) sightings.clear();
+            selectedChunk[0] = null;
+            page[0] = 0;
+            fillSightingBrowser(theme, table, page, groups, selectedChunk);
+        };
         return list;
+    }
+
+    private void fillSightingBrowser(GuiTheme theme, WTable table, int[] page, boolean[] groups, ChunkPos[] selectedChunk) {
+        table.clear();
+        if (!isActive() || !storageSightings.get() || mc.level == null || mc.player == null) {
+            page[0] = 0;
+            table.add(theme.label("Enable Storage ESP and Last Seen Storage in a world."));
+            return;
+        }
+        if (sightingLevel != mc.level) {
+            page[0] = 0;
+            table.add(theme.label("No sightings yet; return to the world and explore."));
+            return;
+        }
+        ClientLevel menuLevel = mc.level;
+        var player = mc.player.position();
+        Set<BlockPos> opened = openedBlocks();
+        var snapshot = StorageSightingBrowser.build(sightings.newestFirst(), player.x, player.y, player.z,
+            System.nanoTime(), sightingSeconds.get() * 1_000_000_000L, sightingBrowserCategory.get(),
+            sightingBrowserOrder.get(), sightingBrowserSearch.get(), sightingBrowserRange.get(),
+            sighting -> showSighting(sighting, opened), this::packetTypeName);
+        if (groups[0] && selectedChunk[0] == null) {
+            var current = StorageSightingBrowser.page(snapshot.groups(), page[0], 5);
+            page[0] = current.index();
+            table.add(theme.label("Chunks: " + current.total() + " | page " + (current.index() + 1) + "/" + current.pages()));
+            table.row();
+            for (var group : current.entries()) {
+                table.add(theme.label("Chunk " + group.chunk().x() + ", " + group.chunk().z() + " | " + group.entries().size()
+                    + " locations | newest " + StorageSightingBrowser.age(group.newestAgeNanos())
+                    + " | nearest " + StorageSightingBrowser.distance(group.nearest().distanceSquared())));
+                table.row();
+                var view = table.add(theme.button("View chunk")).widget();
+                view.action = () -> { selectedChunk[0] = group.chunk(); page[0] = 0; fillSightingBrowser(theme, table, page, groups, selectedChunk); };
+                table.row();
+            }
+        } else {
+            var entries = selectedChunk[0] == null ? snapshot.entries() : StorageSightingBrowser.inChunk(snapshot, selectedChunk[0]);
+            var current = StorageSightingBrowser.page(entries, page[0], 5);
+            page[0] = current.index();
+            String title = selectedChunk[0] == null ? "Locations" : "Chunk " + selectedChunk[0].x() + ", " + selectedChunk[0].z();
+            table.add(theme.label(title + ": " + current.total() + " | page " + (current.index() + 1) + "/" + current.pages()));
+            table.row();
+            if (selectedChunk[0] != null) {
+                var back = table.add(theme.button("Back to chunks")).widget();
+                back.action = () -> { selectedChunk[0] = null; page[0] = 0; fillSightingBrowser(theme, table, page, groups, selectedChunk); };
+                table.row();
+            }
+            for (var entry : current.entries()) {
+                table.add(theme.label(entry.typeName() + " | " + entry.pos().toShortString() + " | "
+                    + StorageSightingBrowser.age(entry.ageNanos()) + " ago | " + StorageSightingBrowser.distance(entry.distanceSquared())));
+                table.row();
+                var actions = table.add(theme.horizontalList()).widget();
+                var save = actions.add(theme.button("Save waypoint")).widget();
+                save.action = () -> saveSighting(entry, menuLevel);
+                var copy = actions.add(theme.button("Copy XYZ")).widget();
+                copy.action = () -> copySighting(entry, menuLevel);
+                var forget = actions.add(theme.button("Forget")).widget();
+                forget.action = () -> {
+                    if (currentSighting(entry, menuLevel)) sightings.remove(entry.pos());
+                    else warning("That observation changed; refresh the browser.");
+                    fillSightingBrowser(theme, table, page, groups, selectedChunk);
+                };
+                table.row();
+            }
+        }
+    }
+
+    private boolean currentSighting(StorageSightingBrowser.Entry entry, ClientLevel menuLevel) {
+        if (!isActive() || !storageSightings.get() || menuLevel == null || menuLevel != mc.level || menuLevel != sightingLevel
+            || mc.player == null || Math.max(0, System.nanoTime() - entry.seenAt()) >= sightingSeconds.get() * 1_000_000_000L) return false;
+        StorageSightings.Sighting current = sightings.get(entry.pos());
+        return current != null && current.type() == entry.type() && current.seenAtNanos() == entry.seenAt()
+            && showSighting(current, openedBlocks());
+    }
+
+    private void saveSighting(StorageSightingBrowser.Entry entry, ClientLevel menuLevel) {
+        if (!currentSighting(entry, menuLevel)) {
+            warning("That observation changed or expired; refresh the browser.");
+            return;
+        }
+        if (menuLevel.dimension() != Level.OVERWORLD && menuLevel.dimension() != Level.NETHER && menuLevel.dimension() != Level.END) {
+            warning("This dimension is not supported by saved waypoints.");
+            return;
+        }
+        var dimension = PlayerUtils.getDimension();
+        for (Waypoint waypoint : Waypoints.get()) {
+            if (waypoint.dimension.get() == dimension && waypoint.pos.get().equals(entry.pos())
+                && StorageMarkerReceipt.isStorageWaypointName(waypoint.name.get())) {
+                info("This storage location is already saved.");
+                return;
+            }
+        }
+        var waypoint = new Waypoint.Builder().name("Last seen storage").pos(entry.pos()).icon("diamond").dimension(dimension).build();
+        waypoint.opposite.set(false);
+        Waypoints.get().add(waypoint);
+        info("Saved historical storage at %s; its current state is unknown.", entry.pos().toShortString());
+    }
+
+    private void copySighting(StorageSightingBrowser.Entry entry, ClientLevel menuLevel) {
+        if (!currentSighting(entry, menuLevel)) {
+            warning("That observation changed or expired; refresh the browser.");
+            return;
+        }
+        BlockPos pos = entry.pos();
+        mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+            + " (" + menuLevel.dimension().identifier() + ") - last seen storage; current state unknown");
+        info("Copied historical storage coordinates.");
+    }
+
+    private void saveSelectedMarker() {
+        if (!isActive() || mc.level == null || mc.player == null || receiptLevel != mc.level || receipt.pos() == null) {
+            warning("Inspect a storage marker first.");
+            return;
+        }
+        if (mc.level.dimension() != Level.OVERWORLD && mc.level.dimension() != Level.NETHER && mc.level.dimension() != Level.END) {
+            warning("This dimension is not supported by saved waypoints.");
+            return;
+        }
+        updateReceipt();
+        String name = receipt.waypointName();
+        if (name == null) { warning("No storage observation to save."); return; }
+        BlockPos pos = receipt.pos();
+        var dimension = PlayerUtils.getDimension();
+        var waypoints = Waypoints.get();
+        for (Waypoint waypoint : waypoints) {
+            if (waypoint.dimension.get() == dimension && waypoint.pos.get().equals(pos)
+                && StorageMarkerReceipt.isStorageWaypointName(waypoint.name.get())) {
+                info("This storage location is already saved.");
+                return;
+            }
+        }
+        var waypoint = new Waypoint.Builder().name(name).pos(pos).icon("diamond").dimension(dimension).build();
+        waypoint.opposite.set(false);
+        waypoints.add(waypoint);
+        info("Saved %s at %s.", name, pos.toShortString());
     }
 
     @EventHandler
@@ -698,12 +1048,21 @@ public class StorageESP extends Module {
 
     @EventHandler
     private void onRender(Render3DEvent event) {
+        liveLabels.clear();
+        individualBeamCandidates.clear();
+        liveLabelLevel = mc.level;
+        clusterCapturing = storageGroups.get() && clusterLevel == mc.level && clusterCaptureRequested && clusterScan == null;
+        if (clusterCapturing) {
+            clusterSnapshot.clear();
+            clusterTruncated = !blockStateFallback.get() || scanLevel != mc.level;
+        }
         beginReceiptSelection();
         count = 0;
         var interactedBlocks = openedBlocks();
 
         for (var chunkAccess : Utils.chunks()) {
             if (!(chunkAccess instanceof LevelChunk chunk)) continue;
+            if (clusterCapturing && blockStateFallback.get() && blockStates.isPending(chunk)) clusterTruncated = true;
 
             var blockEntities = chunk.getBlockEntities();
             for (BlockEntity blockEntity : blockEntities.values()) {
@@ -724,12 +1083,23 @@ public class StorageESP extends Module {
             }
         }
 
+        if (clusterCapturing) {
+            clusterScan = new StorageClusters.Scan(new ArrayList<>(clusterSnapshot), groupRadius.get(), groupMinimum.get());
+            clusterScanTime = System.nanoTime();
+            clusterScanTruncated = clusterTruncated;
+            clusterCaptureRequested = false;
+            clusterCapturing = false;
+            clusterSnapshot.clear();
+        }
+
         finishReceiptSelection();
 
         if (storageVehicles.get() || shulkerItems.get() || storageDisplays.get()) {
             for (Entity entity : mc.level.entitiesForRendering()) {
                 Color color;
                 AABB box;
+                String labelName;
+                Supplier<String> itemDetail = null;
                 if (entity instanceof Display.BlockDisplay display) {
                     if (!storageDisplays.get() || display.blockRenderState() == null) continue;
                     if (storageColor(StorageBlockStates.type(display.blockRenderState().blockState())) == null) continue;
@@ -737,6 +1107,7 @@ public class StorageESP extends Module {
                     box = StorageEntityData.displayBounds(display, event.tickDelta, camera.yRot(), camera.xRot());
                     if (box == null) continue;
                     color = storageDisplayColor.get();
+                    labelName = showLiveLabels.get() ? display.blockRenderState().blockState().getBlock().getName().getString() + " display" : null;
                 } else {
                     StorageEntityData.Kind kind = StorageEntityData.classify(entity, storageVehicles.get(), shulkerItems.get());
                     if (kind == null) continue;
@@ -746,6 +1117,15 @@ public class StorageESP extends Module {
                         case SHULKER_ITEM -> shulker.get();
                         case FILLED_SHULKER_ITEM -> filledShulkerItem.get();
                     };
+                    labelName = switch (kind) {
+                        case CHEST_VEHICLE -> "Chest vehicle";
+                        case HOPPER_VEHICLE -> "Hopper minecart";
+                        case SHULKER_ITEM -> "Shulker box item";
+                        case FILLED_SHULKER_ITEM -> "Shulker box item (contents received)";
+                    };
+                    if (showLiveLabels.get() && receivedItemDetails.get() && kind == StorageEntityData.Kind.FILLED_SHULKER_ITEM) {
+                        itemDetail = () -> StorageItemSummary.container(StorageEntityData.displayedItem(entity));
+                    }
                     double x = Mth.lerp(event.tickDelta, entity.xOld, entity.getX()) - entity.getX();
                     double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) - entity.getY();
                     double z = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ()) - entity.getZ();
@@ -756,6 +1136,8 @@ public class StorageESP extends Module {
 
                 var center = box.getCenter();
                 if (!prepareColors(color, center.x, center.y, center.z)) continue;
+                if (showLiveLabels.get()) considerLiveLabel(labelName, itemDetail, center.x, box.maxY + 0.15, center.z,
+                    center.x, center.y, center.z, lineColor);
                 drawTracer(event, center.x, center.y, center.z);
                 if (mode.get() == Mode.Box) event.renderer.box(box, sideColor, lineColor, shapeMode.get(), 0);
                 else renderShaderBox(box);
@@ -764,6 +1146,13 @@ public class StorageESP extends Module {
         }
 
         if (mesh.isBuilding()) renderStorageMask(event);
+
+        drawStorageGroupBeams(event);
+        if (individualBeams.get()) for (var beam : individualBeamCandidates.nearest()) {
+            BlockPos pos = beam.pos();
+            drawBeam(event, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
+                individualBeamHeight.get(), new Color(beam.color()));
+        }
 
         if (storageSightings.get() && sightingLevel == mc.level) {
             for (var sighting : sightings.newestFirst()) {
@@ -870,6 +1259,92 @@ public class StorageESP extends Module {
         if (compact) packetLabelBatch.end(event.graphics, true);
     }
 
+    private void clearLiveLabels() {
+        liveLabels.clear();
+        liveLabelLevel = null;
+    }
+
+    private void considerLiveLabel(String name, Supplier<String> detail, double labelX, double labelY, double labelZ,
+                                   double targetX, double targetY, double targetZ, Color color) {
+        if (color.a == 0) return;
+        liveLabelPos.set(labelX, labelY, labelZ);
+        if (!NametagUtils.to2D(liveLabelPos, 1, false) || !Double.isFinite(liveLabelPos.x) || !Double.isFinite(liveLabelPos.y)
+            || liveLabelPos.x < 0 || liveLabelPos.y < 0 || liveLabelPos.x > mc.getWindow().getWidth()
+            || liveLabelPos.y > mc.getWindow().getHeight()) return;
+        var camera = mc.gameRenderer.mainCamera().position();
+        double dx = targetX - camera.x, dy = targetY - camera.y, dz = targetZ - camera.z;
+        liveLabels.offer(name, detail, labelX, labelY, labelZ, dx * dx + dy * dy + dz * dz, color.getPacked(), liveLabelLimit.get());
+    }
+
+    @EventHandler
+    private void onLiveLabels(Render2DEvent event) {
+        if (!showLiveLabels.get() || liveLabelLevel == null || liveLabelLevel != mc.level || mc.player == null) {
+            clearLiveLabels();
+            return;
+        }
+        var labels = liveLabels.nearestFirst();
+        clearLiveLabels();
+        if (labels.isEmpty()) return;
+        liveLabelLayout.clear();
+        WorldMarkerHudSpace.reserve(liveLabelLayout, event.graphics);
+        liveLabelBatch.begin(event.graphics);
+        for (var label : labels) {
+            liveLabelPos.set(label.x(), label.y(), label.z());
+            liveLabelBatch.add(liveLabelPos, StorageLiveLabels.text(label), StorageLiveLabels.compactText(label),
+                new Color(label.color()), liveLabelLayout, false);
+        }
+        liveLabelBatch.end(event.graphics, true);
+    }
+
+    @EventHandler
+    private void onStorageGroupLabels(Render2DEvent event) {
+        if (!storageGroups.get() || clusterLevel != mc.level || mc.level == null || mc.player == null || clusterGroups.isEmpty()) return;
+        long age = Math.max(0, System.nanoTime() - clusterResultTime);
+        if (age > CLUSTER_MAX_AGE_NANOS) return;
+        clusterLayout.clear();
+        WorldMarkerHudSpace.reserve(clusterLayout, event.graphics);
+        clusterLabels.begin(event.graphics);
+        int visible = 0;
+        for (var group : clusterGroups) {
+            clusterProjection.set(group.x(), group.y() + 0.75, group.z());
+            if (!NametagUtils.to2D(clusterProjection, 1, false) || !Double.isFinite(clusterProjection.x) || !Double.isFinite(clusterProjection.y)
+                || clusterProjection.x < 0 || clusterProjection.y < 0 || clusterProjection.x > mc.getWindow().getWidth()
+                || clusterProjection.y > mc.getWindow().getHeight()) continue;
+            String text = (clusterResultTruncated ? "Partial storage group: " : "Storage group: ")
+                + group.blocks() + " blocks · seen " + age / 1_000_000_000L + "s ago";
+            clusterLabelPos.set(group.x(), group.y() + 0.75, group.z());
+            clusterLabels.add(clusterLabelPos, text, groupColor.get(), clusterLayout, false);
+            if (++visible == 16) break;
+        }
+        clusterLabels.end(event.graphics, true);
+    }
+
+    private void drawStorageGroupBeams(Render3DEvent event) {
+        if (!storageGroups.get() || !groupBeams.get() || groupColor.get().a == 0 || clusterLevel != mc.level || mc.level == null) return;
+        long age = Math.max(0, System.nanoTime() - clusterResultTime);
+        if (age > CLUSTER_MAX_AGE_NANOS) return;
+        int count = 0;
+        // Groups are ranked by size. A fixed cap keeps dense bases readable and bounds geometry.
+        for (var group : clusterGroups) {
+            if (drawBeam(event, group.x(), group.y() + 0.25, group.z(), groupBeamHeight.get(), groupColor.get()) && ++count == 16) break;
+        }
+    }
+
+    private boolean drawBeam(Render3DEvent event, double x, double y, double z, int height, Color color) {
+        double top = Math.min(y + height, mc.level.getMaxY() + 1.0);
+        if (top <= y || color.a == 0) return false;
+        groupBeamFade.set(color).a(0);
+        groupBeamEdge.set(color).a(color.a * 2 / 5);
+        event.renderer.line(x, y, z, x, top, z, color, groupBeamFade);
+        for (int dx = -1; dx <= 1; dx += 2) for (int dz = -1; dz <= 1; dz += 2) {
+            double railX = x + dx * 0.18, railZ = z + dz * 0.18;
+            event.renderer.line(railX, y, railZ, railX, top, railZ, groupBeamEdge, groupBeamFade);
+        }
+        event.renderer.line(x - 0.45, y, z, x + 0.45, y, z, color);
+        event.renderer.line(x, y, z - 0.45, x, y, z + 0.45, color);
+        return true;
+    }
+
 
     private void renderStorageBlock(Render3DEvent event, BlockPos pos, BlockState state, BlockEntity blockEntity, Color color, Set<BlockPos> interactedBlocks) {
         if (color == null) return;
@@ -879,16 +1354,42 @@ public class StorageESP extends Module {
             if (openedColor.get().a > 0) color = openedColor.get();
         }
 
+        if (clusterCapturing && !clusterSnapshot.contains(pos)) {
+            if (clusterSnapshot.size() < CLUSTER_LIMIT) clusterSnapshot.add(pos.immutable());
+            else clusterTruncated = true;
+        }
+
         double x = pos.getX() + 0.5;
         double y = pos.getY() + 0.5;
         double z = pos.getZ() + 0.5;
         if (!prepareColors(color, x, y, z)) return;
+        if (individualBeams.get() && lineColor.a > 0) {
+            Vec3 camera = mc.gameRenderer.mainCamera().position();
+            double dx = x - camera.x, dy = y - camera.y, dz = z - camera.z;
+            individualBeamCandidates.offer(pos, dx * dx + dy * dy + dz * dz, lineColor.getPacked());
+        }
+        if (showLiveLabels.get()) {
+            Supplier<String> detail = receivedItemDetails.get() && blockEntity instanceof ShelfBlockEntity shelf
+                ? () -> StorageItemSummary.shelf(shelf.getItems()) : null;
+            considerLiveLabel(state.getBlock().getName().getString(), detail, x, pos.getY() + 1.15, z, x, y, z, lineColor);
+        }
         drawTracer(event, x, y, z);
         if (receiptRayStart != null) considerReceipt(pos, new AABB(pos));
 
         if (mode.get() == Mode.Shader && blockEntity != null) {
+            int indicesBefore = mesh.getIndicesCount();
             vertexConsumerProvider.setColor(lineColor);
-            SimpleBlockRenderer.renderWithBlockEntity(blockEntity, event.tickDelta, vertexConsumerProvider);
+            vertexConsumerProvider.discardIncompleteQuad();
+            try {
+                SimpleBlockRenderer.renderWithBlockEntity(blockEntity, event.tickDelta, vertexConsumerProvider);
+            } finally {
+                vertexConsumerProvider.discardIncompleteQuad();
+            }
+            if (mesh.getIndicesCount() == indicesBefore) {
+                int excludeDir = isChest(state) && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE
+                    ? Dir.get(ChestBlock.getConnectedDirection(state)) : 0;
+                renderShaderBox(storageBox(pos, state, excludeDir));
+            }
         } else {
             int excludeDir = isChest(state) && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE
                 ? Dir.get(ChestBlock.getConnectedDirection(state)) : 0;
@@ -969,6 +1470,10 @@ public class StorageESP extends Module {
 
     public boolean isShader() {
         return isActive() && mode.get() == Mode.Shader;
+    }
+
+    public float glowStrength() {
+        return (float) (glowMultiplier.get() * (softGlow.get() && glowPulse.get() ? ESPPulse.factor(System.nanoTime(), glowPulseSpeed.get()) : 1));
     }
 
     public enum Mode {

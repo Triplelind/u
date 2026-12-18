@@ -12,10 +12,13 @@ import meteordevelopment.meteorclient.events.meteor.KeyInputEvent;
 import meteordevelopment.meteorclient.events.meteor.MouseClickEvent;
 import meteordevelopment.meteorclient.events.meteor.MouseScrollEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
+import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.world.ChunkOcclusionEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.pathing.PathManagers;
+import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.settings.BoolSetting;
+import meteordevelopment.meteorclient.settings.ColorSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
@@ -27,6 +30,11 @@ import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.misc.input.Input;
 import meteordevelopment.meteorclient.utils.misc.input.KeyAction;
 import meteordevelopment.meteorclient.utils.player.Rotations;
+import meteordevelopment.meteorclient.utils.render.NametagUtils;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
+import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
 import net.minecraft.client.Camera;
@@ -41,6 +49,7 @@ import net.minecraft.world.entity.projectile.ProjectileUtil;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.*;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import org.joml.Vector2d;
 import org.joml.Vector3d;
 import org.jspecify.annotations.Nullable;
 
@@ -48,6 +57,7 @@ import static com.mojang.blaze3d.platform.InputConstants.KEY_F3;
 
 public class Freecam extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sgVisuals = settings.createGroup("Visuals");
     private final SettingGroup sgPathing = settings.createGroup("Pathing");
 
     private final Setting<Double> speed = sgGeneral.add(new DoubleSetting.Builder()
@@ -124,6 +134,21 @@ public class Freecam extends Module {
         .build()
     );
 
+    private final Setting<Boolean> bodyMarker = sgVisuals.add(new BoolSetting.Builder()
+        .name("body-marker")
+        .description("Shows your player's position and distance, including when it is offscreen.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<SettingColor> bodyMarkerColor = sgVisuals.add(new ColorSetting.Builder()
+        .name("body-marker-color")
+        .description("Color of the player position marker.")
+        .defaultValue(new SettingColor(110, 205, 240, 230))
+        .visible(bodyMarker::get)
+        .build()
+    );
+
     private final Setting<Boolean> baritoneClick = sgPathing.add(new BoolSetting.Builder()
         .name("click-to-path")
         .description("Sets a pathfinding goal to any block/entity you click at.")
@@ -153,6 +178,9 @@ public class Freecam extends Module {
     private boolean forward, backward, right, left, up, down, isSneaking;
 
     private long clickTs = 0;
+    private final Vector3d markerMin = new Vector3d(), markerMax = new Vector3d(), markerLabel = new Vector3d();
+    private final Vector2d markerAnchor = new Vector2d(), markerDirection = new Vector2d();
+    private final WorldMarkerLabelLayout markerLayout = new WorldMarkerLabelLayout();
 
     public Freecam() {
         super(Categories.Render, "freecam", "Allows the camera to move away from the player.");
@@ -221,6 +249,60 @@ public class Freecam extends Module {
         prevPos.set(pos);
         lastYaw = yaw;
         lastPitch = pitch;
+    }
+
+    @EventHandler
+    private void onRenderMarker(Render2DEvent event) {
+        if (!bodyMarker.get() || bodyMarkerColor.get().a == 0 || mc.level == null || mc.player == null
+            || mc.gameRenderer.gameRenderState().guiRenderState.isHudHidden) return;
+
+        // Use the same interpolated body position as entity rendering, including server corrections.
+        double x = Mth.lerp(event.tickDelta, mc.player.xOld, mc.player.getX()) - mc.player.getX();
+        double y = Mth.lerp(event.tickDelta, mc.player.yOld, mc.player.getY()) - mc.player.getY();
+        double z = Mth.lerp(event.tickDelta, mc.player.zOld, mc.player.getZ()) - mc.player.getZ();
+        AABB box = mc.player.getBoundingBox().move(x, y, z);
+        Vec3 camera = mc.gameRenderer.mainCamera().position();
+        double dx = (box.minX + box.maxX) * 0.5 - camera.x;
+        double dy = (box.minY + box.maxY) * 0.5 - camera.y;
+        double dz = (box.minZ + box.maxZ) * 0.5 - camera.z;
+        double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        // Avoid placing a label over the crosshair when the camera is still near the body.
+        if (!Double.isFinite(distance) || distance < 4) return;
+
+        boolean projected, offscreen;
+        if (distance >= 128) {
+            // A distant body is a navigation reference. Never require its world geometry to be drawable.
+            double centerX = (box.minX + box.maxX) * 0.5, centerZ = (box.minZ + box.maxZ) * 0.5;
+            projected = NametagUtils.projectHudPoint(centerX, box.maxY, centerZ, markerMin);
+            markerMax.set(markerMin);
+            offscreen = NametagUtils.to2DPointEdge(projected, markerMin, centerX, box.maxY, centerZ, 16, markerAnchor, markerDirection);
+        } else {
+            projected = NametagUtils.to2DBox(box, 0, 0, 0, markerMin, markerMax);
+            offscreen = NametagUtils.to2DEdge(projected, markerMin, markerMax, box, 0, 0, 0, 16, markerAnchor, markerDirection);
+        }
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        double width = window.getWidth() / scale, height = window.getHeight() / scale;
+        if (offscreen) {
+            ESPOutlineGeometry.avoidHotbar(markerAnchor, markerDirection, width, height, window.getGuiScale() / scale);
+            double x0 = markerAnchor.x, y0 = markerAnchor.y, vx = markerDirection.x, vy = markerDirection.y;
+            Renderer2D.COLOR.begin();
+            HorizonMarker.arrow(x0, y0, vx, vy, bodyMarkerColor.get());
+            Renderer2D.COLOR.render();
+            markerLabel.set(x0 - vx * 18, y0 - vy * 18, 0);
+        } else {
+            if (!projected || markerMax.x < 0 || markerMin.x > width || markerMax.y < 0 || markerMin.y > height) return;
+            positionBodyLabel(markerMin, markerMax, width, height, window.getGuiScale() / scale, markerLabel);
+        }
+        markerLayout.clear();
+        WorldMarkerHudSpace.reserve(markerLayout, event.graphics);
+        WorldMarkerLabel.drawScreen(event.graphics, markerLabel, HorizonMarker.describe("Body", distance, box.minY - camera.y, 1), bodyMarkerColor.get(), markerLayout);
+    }
+
+    static void positionBodyLabel(Vector3d min, Vector3d max, double width, double height, double guiScale, Vector3d result) {
+        // The label renderer rejects anchors above the viewport before applying its own HUD insets.
+        double top = Math.min(height, 18 * guiScale);
+        result.set(Math.clamp((min.x + max.x) * 0.5, 0, width), Math.clamp(min.y, top, height), 0);
     }
 
     private void unpress() {

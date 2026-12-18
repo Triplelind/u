@@ -36,6 +36,8 @@ final class StorageSightings {
         chunks.computeIfAbsent(chunkOf(key), _ -> new HashSet<>()).add(key);
     }
 
+    Sighting get(BlockPos pos) { return entries.get(pos); }
+
     void remove(BlockPos pos) {
         Sighting previous = entries.remove(pos);
         if (previous == null) return;

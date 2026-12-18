@@ -100,6 +100,10 @@ public class NametagUtils {
         return boxProjection.edgeMarker(projected, screen, screen, x, y, z, inset, anchor, direction);
     }
 
+    public static boolean projectHudPoint(double x, double y, double z, Vector3d screen) {
+        return boxProjection.projectHudPoint(x, y, z, screen);
+    }
+
     public static void begin(Vector3d pos) {
         Matrix4fStack matrices = RenderSystem.getModelViewStack();
         begin(matrices, pos);

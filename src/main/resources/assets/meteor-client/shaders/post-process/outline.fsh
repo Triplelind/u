@@ -15,6 +15,7 @@ layout (std140) uniform OutlineData {
     float fillOpacity;
     int shapeMode;
     float glowMultiplier;
+    int coreWidth;
 } u_Outline;
 
 layout (location = 0) out vec4 color;
@@ -75,9 +76,18 @@ void main() {
 
         if (nearest.a == 0.0) discard;
         float distance = sqrt(nearestSq);
+#ifdef SOFT_GLOW
+        float core = 1.0 - smoothstep(float(u_Outline.coreWidth), float(u_Outline.coreWidth) + 1.0, distance);
+        float haloRange = float(max(width - u_Outline.coreWidth, 1));
+        float t = clamp((distance - float(u_Outline.coreWidth)) / haloRange, 0.0, 1.0);
+        float fade = 1.0 - smoothstep(0.0, 1.0, t);
+        float strength = (1.0 - exp(-max(u_Outline.glowMultiplier, 0.0) * 0.35)) * 0.65;
+        center = vec4(nearest.rgb, nearest.a * max(core, fade * fade * strength));
+#else
         float feather = 1.0 - smoothstep(float(width) - 0.5, featherLimit, distance);
         float glow = clamp((1.0 - nearestSq / (featherLimit * featherLimit)) * u_Outline.glowMultiplier, 0.0, 1.0);
         center = vec4(nearest.rgb, nearest.a * feather * glow);
+#endif
 #else
         float dist = u_Outline.width * u_Outline.width * 4.0;
 
@@ -87,8 +97,10 @@ void main() {
 
                 if (offset.a != 0) {
                     float ndist = x * x + y * y - 1.0;
-                    dist = min(ndist, dist);
-                    center = offset;
+                    if (ndist < dist) {
+                        dist = ndist;
+                        center = offset;
+                    }
                 }
             }
         }
@@ -96,7 +108,7 @@ void main() {
         float minDist = u_Outline.width * u_Outline.width;
 
         if (dist > minDist) center.a = 0.0;
-        else center.a = min((1.0 - (dist / minDist)) * u_Outline.glowMultiplier, 1.0);
+        else center.a *= clamp((1.0 - (dist / minDist)) * u_Outline.glowMultiplier, 0.0, 1.0);
 #endif
     }
 

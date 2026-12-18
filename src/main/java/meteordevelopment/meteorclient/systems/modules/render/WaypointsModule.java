@@ -17,16 +17,22 @@ import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WCheckbox;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WConfirmedMinus;
 import meteordevelopment.meteorclient.pathing.PathManagers;
+import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.renderer.text.TextRenderer;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.movement.WaypointWalker;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.player.ChatUtils;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.render.NametagUtils;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.client.Minecraft;
@@ -35,7 +41,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Vector2d;
 import org.joml.Vector3d;
 
 import java.text.SimpleDateFormat;
@@ -51,6 +59,17 @@ public class WaypointsModule extends Module {
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgDeathPosition = settings.createGroup("Death Position");
+    private final SettingGroup sgHorizon = settings.createGroup("Horizon");
+
+    private final Setting<Boolean> horizon = sgHorizon.add(new BoolSetting.Builder()
+        .name("horizon-arrows").description("Show directions to saved waypoints outside the view, grouped by bearing.")
+        .defaultValue(false).build());
+    private final Setting<Integer> horizonMinimum = sgHorizon.add(new IntSetting.Builder()
+        .name("horizon-minimum-distance").description("Minimum distance for an offscreen arrow in blocks.")
+        .defaultValue(64).range(0, 2048).sliderRange(0, 256).visible(horizon::get).build());
+    private final Setting<Integer> horizonLimit = sgHorizon.add(new IntSetting.Builder()
+        .name("horizon-arrow-limit").description("Maximum number of waypoint arrows on screen.")
+        .defaultValue(6).range(1, HorizonSectors.SECTORS).visible(horizon::get).build());
 
     public final Setting<Integer> textRenderDistance = sgGeneral.add(new IntSetting.Builder()
         .name("text-render-distance")
@@ -92,12 +111,23 @@ public class WaypointsModule extends Module {
     }
 
     private final SimpleDateFormat dateFormat = new SimpleDateFormat("HH:mm:ss");
+    private final HorizonSectors<Waypoint> sectors = new HorizonSectors<>();
+    private final WorldMarkerLabelLayout horizonLayout = new WorldMarkerLabelLayout();
+    private final Vector2d horizonAnchor = new Vector2d(), horizonDirection = new Vector2d();
+    private final Vector3d horizonLabel = new Vector3d();
 
     @EventHandler
     private void onRender2D(Render2DEvent event) {
         TextRenderer text = TextRenderer.get();
         Vector3d center = new Vector3d(mc.getWindow().getWidth() / 2.0, mc.getWindow().getHeight() / 2.0, 0);
         int textRenderDist = textRenderDistance.get();
+        boolean showHorizon = horizon.get() && !mc.gui.hud.isHidden();
+        var window = mc.getWindow();
+        double screenScale = window.calculateScale(1, false);
+        double width = window.getWidth() / screenScale, height = window.getHeight() / screenScale;
+        double guiScale = window.getGuiScale() / screenScale;
+        Vec3 camera = mc.gameRenderer.mainCamera().position();
+        sectors.clear();
 
         List<Waypoint> toRemove = new ArrayList<>();
         for (Waypoint waypoint : Waypoints.get()) {
@@ -125,7 +155,15 @@ public class WaypointsModule extends Module {
 
             // Continue if this waypoint should not be rendered
             if (dist > waypoint.maxVisible.get()) continue;
-            if (!NametagUtils.to2D(pos, waypoint.scale.get() - 0.2)) continue;
+            double worldX = pos.x, worldY = pos.y, worldZ = pos.z;
+            boolean projected = NametagUtils.to2D(pos, waypoint.scale.get() - 0.2);
+            if (showHorizon && dist >= Math.max(horizonMinimum.get(), waypointFadeDistance.get()) && waypoint.color.get().a > 0
+                && NametagUtils.to2DPointEdge(projected, pos, worldX, worldY, worldZ, 16, horizonAnchor, horizonDirection)) {
+                ESPOutlineGeometry.avoidHotbar(horizonAnchor, horizonDirection, width, height, guiScale);
+                sectors.offer(waypoint, waypoint.uuid, dist, worldY - camera.y, horizonAnchor.x, horizonAnchor.y, horizonDirection.x, horizonDirection.y);
+                continue;
+            }
+            if (!projected) continue;
 
             // Calculate alpha and distance to center of the screen
             double distToCenter = pos.distance(center);
@@ -165,6 +203,28 @@ public class WaypointsModule extends Module {
         }
 
         Waypoints.get().removeAll(toRemove);
+        if (showHorizon) renderHorizon(event);
+        sectors.clear();
+    }
+
+    private void renderHorizon(Render2DEvent event) {
+        var markers = sectors.visible(horizonLimit.get(), 20);
+        if (markers.isEmpty()) return;
+        Renderer2D.COLOR.begin();
+        for (var group : markers) {
+            var m = group.marker();
+            HorizonMarker.arrow(m.x(), m.y(), m.vx(), m.vy(), m.value().color.get());
+        }
+        Renderer2D.COLOR.render();
+
+        horizonLayout.clear();
+        WorldMarkerHudSpace.reserve(horizonLayout, event.graphics);
+        for (var group : markers) {
+            var m = group.marker();
+            horizonLabel.set(m.x() - m.vx() * 20, m.y() - m.vy() * 20, 0);
+            String label = HorizonMarker.describe(m.value().name.get(), m.distance(), m.dy(), group.count());
+            WorldMarkerLabel.drawScreenCondensed(event.graphics, horizonLabel, label, m.value().color.get(), horizonLayout);
+        }
     }
 
     @EventHandler
@@ -228,6 +288,9 @@ public class WaypointsModule extends Module {
 
     private void initTable(GuiTheme theme, WTable table) {
         table.clear();
+        if (!Utils.canUpdate()) return;
+        var menuLevel = mc.level;
+        WaypointWalker walker = Modules.get().get(WaypointWalker.class);
 
         for (Waypoint waypoint : Waypoints.get()) {
             boolean validDim = Waypoints.checkDimension(waypoint);
@@ -246,6 +309,15 @@ public class WaypointsModule extends Module {
             WButton edit = table.add(theme.button(GuiRenderer.EDIT)).widget();
             edit.action = () -> mc.gui.setScreen(new EditWaypointScreen(theme, waypoint, () -> initTable(theme, table)));
 
+            var copy = table.add(theme.button("Copy XYZ")).widget();
+            copy.action = () -> {
+                if (mc.level != menuLevel) return;
+                BlockPos pos = waypoint.pos.get();
+                mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+                    + " (" + waypoint.dimension.get().toIdentifier() + ")");
+                info("Copied waypoint coordinates.");
+            };
+
             // Goto
             if (validDim) {
                 WButton gotoB = table.add(theme.button("Goto")).widget();
@@ -254,6 +326,14 @@ public class WaypointsModule extends Module {
                         PathManagers.get().stop();
 
                     PathManagers.get().moveTo(waypoint.getPos());
+                };
+            }
+
+            if (walker.available() && waypoint.dimension.get() == PlayerUtils.getDimension()) {
+                WButton plan = table.add(theme.button("Plan")).widget();
+                plan.action = () -> {
+                    walker.choose(waypoint.getPos());
+                    mc.gui.setScreen(null);
                 };
             }
 
@@ -289,6 +369,29 @@ public class WaypointsModule extends Module {
 
         WButton create = table.add(theme.button("Create")).expandX().widget();
         create.action = () -> mc.gui.setScreen(new EditWaypointScreen(theme, null, () -> initTable(theme, table)));
+        var saveHere = table.add(theme.button("Save Here")).widget();
+        saveHere.action = () -> {
+            if (mc.level != menuLevel || mc.player == null || !mc.player.isAlive()) return;
+            var key = menuLevel.dimension();
+            if (key != Level.OVERWORLD && key != Level.NETHER && key != Level.END) {
+                info("Saved waypoints do not support this dimension.");
+                return;
+            }
+            var dimension = PlayerUtils.getDimension();
+            BlockPos pos = mc.player.blockPosition();
+            var saved = Waypoints.get();
+            for (Waypoint existing : saved) {
+                if (existing.dimension.get() == dimension && existing.pos.get().equals(pos)) {
+                    info("You already have a waypoint at these coordinates.");
+                    return;
+                }
+            }
+            var waypoint = new Waypoint.Builder().name("Here: " + pos.toShortString())
+                .pos(pos).dimension(dimension).icon("diamond").build();
+            waypoint.opposite.set(false);
+            saved.add(waypoint);
+            initTable(theme, table);
+        };
     }
 
     private static class EditWaypointScreen extends EditSystemScreen<Waypoint> {

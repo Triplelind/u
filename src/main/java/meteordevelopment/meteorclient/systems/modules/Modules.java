@@ -456,9 +456,11 @@ public class Modules extends System<Modules> {
         add(new AutoMend());
         add(new AutoReplenish());
         add(new AutoRespawn());
+        add(new AutoRtp());
         add(new AutoTool());
         add(new BreakDelay());
         add(new ChestSwap());
+        add(new DescentSafety());
         add(new EXPThrower());
         add(new FastUse());
         add(new GhostHand());
@@ -479,6 +481,7 @@ public class Modules extends System<Modules> {
     }
 
     private void initMovement() {
+        add(new WaypointWalker());
         add(new AirJump());
         add(new Anchor());
         add(new AntiVoid());
@@ -514,6 +517,7 @@ public class Modules extends System<Modules> {
     }
 
     private void initRender() {
+        add(new MapNavigator());
         add(new BetterTab());
         add(new BetterTooltips());
         add(new BlockESP());
@@ -548,6 +552,7 @@ public class Modules extends System<Modules> {
         add(new Nametags());
         add(new NoRender());
         add(new PopChams());
+        add(new RaidView());
         add(new StorageESP());
         add(new TimeChanger());
         add(new Tracers());

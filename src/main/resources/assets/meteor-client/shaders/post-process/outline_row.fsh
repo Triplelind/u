@@ -12,6 +12,7 @@ layout (std140) uniform OutlineData {
     float fillOpacity;
     int shapeMode;
     float glowMultiplier;
+    int coreWidth;
 } u_Outline;
 
 void main() {

@@ -5,6 +5,7 @@
 package meteordevelopment.meteorclient.systems.modules.render;
 
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
+import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
 import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
@@ -14,17 +15,24 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.render.NametagUtils;
 import meteordevelopment.meteorclient.utils.render.RenderUtils;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.AbstractBannerBlock;
 import net.minecraft.world.level.block.BeehiveBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -32,17 +40,26 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
+import org.joml.Vector3d;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.function.IntPredicate;
 
 /** Finds selected block states in received chunks, with a bounded amount of scan work per tick. */
 public class BlockWatch extends Module {
+    private static final int SIGN_PREVIEW_LIMIT = 12;
+    private static final double SIGN_PREVIEW_DISTANCE_SQUARED = 64 * 64;
+    private static final Comparator<SignLabel> SIGN_LABEL_ORDER = Comparator.comparingDouble(SignLabel::distanceSquared)
+        .thenComparingLong(label -> label.pos().asLong());
+
     private final SettingGroup general = settings.getDefaultGroup();
     private final SettingGroup appearance = settings.createGroup("Appearance");
 
@@ -56,6 +73,9 @@ public class BlockWatch extends Module {
     private final Setting<Boolean> pistons = toggle("pistons", "Mark normal and sticky pistons.");
     private final Setting<Boolean> banners = general.add(new BoolSetting.Builder().name("banners")
         .description("Mark standing and wall banners.").defaultValue(false).onChanged(_ -> rescan()).build());
+    private final Setting<Boolean> signPreviews = general.add(new BoolSetting.Builder().name("sign-previews")
+        .description("Mark signs and preview the front and back text of nearby signs the client has received.")
+        .defaultValue(false).onChanged(_ -> rescan()).build());
     private final Setting<Boolean> longDripstone = general.add(new BoolSetting.Builder().name("long-dripstone")
         .description("Mark vertical runs of pointed dripstone.").defaultValue(false).onChanged(_ -> rescan()).build());
     private final Setting<Integer> dripstoneLength = general.add(new IntSetting.Builder().name("minimum-dripstone-length")
@@ -83,6 +103,10 @@ public class BlockWatch extends Module {
     private final Map<ChunkPos, List<BlockPos>> found = new HashMap<>();
     private final ArrayDeque<Work> queue = new ArrayDeque<>();
     private final Set<ChunkPos> scanned = new HashSet<>();
+    private final PriorityQueue<SignLabel> signLabels = new PriorityQueue<>(SIGN_PREVIEW_LIMIT, SIGN_LABEL_ORDER.reversed());
+    private final Vector3d signLabelPoint = new Vector3d();
+    private final WorldMarkerLabelLayout signLabelLayout = new WorldMarkerLabelLayout();
+    private final WorldMarkerLabel.CondensedBatch signLabelBatch = new WorldMarkerLabel.CondensedBatch();
     private ClientLevel level;
     private Work active;
     private boolean seed;
@@ -107,6 +131,7 @@ public class BlockWatch extends Module {
     private void onLeave(GameLeftEvent event) { clear(); }
 
     private void clear() {
+        signLabels.clear();
         work.clear(); found.clear(); queue.clear(); scanned.clear(); active = null; level = null; seed = false; cleanupTicks = 0;
     }
 
@@ -169,7 +194,8 @@ public class BlockWatch extends Module {
     }
 
     private boolean matches(BlockState state) {
-        return (banners.get() && state.getBlock() instanceof AbstractBannerBlock)
+        return (signPreviews.get() && state.is(BlockTags.ALL_SIGNS))
+            || (banners.get() && state.getBlock() instanceof AbstractBannerBlock)
             || matchesState(state, spawners.get(), fullHives.get(), ripeBerries.get(), berryAge.get(), rotatedDeepslate.get(), pistons.get(), selected.get());
     }
 
@@ -262,15 +288,65 @@ public class BlockWatch extends Module {
 
     @EventHandler
     private void onRender(Render3DEvent event) {
+        signLabels.clear();
         if (mc.level == null || mc.level != level) return;
         for (Map.Entry<ChunkPos, List<BlockPos>> entry : found.entrySet()) {
             LevelChunk chunk = loaded(entry.getKey());
             if (chunk == null) continue;
             for (BlockPos pos : entry.getValue()) {
-                if (!matchesAt(chunk, pos, chunk.getBlockState(pos))) continue;
+                BlockState state = chunk.getBlockState(pos);
+                if (!matchesAt(chunk, pos, state)) continue;
+                if (signPreviews.get() && state.is(BlockTags.ALL_SIGNS)) collectSignLabel(chunk, pos);
                 event.renderer.box(pos, lineColor.get(), lineColor.get(), ShapeMode.Lines, 0);
                 if (tracers.get()) event.renderer.line(RenderUtils.center.x, RenderUtils.center.y, RenderUtils.center.z, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, lineColor.get());
             }
         }
     }
+
+    private void collectSignLabel(LevelChunk chunk, BlockPos pos) {
+        var camera = mc.gameRenderer.mainCamera().position();
+        double distanceSquared = pos.distToCenterSqr(camera);
+        if (distanceSquared > SIGN_PREVIEW_DISTANCE_SQUARED) return;
+        if (signLabels.size() == SIGN_PREVIEW_LIMIT) {
+            SignLabel farthest = signLabels.element();
+            if (distanceSquared > farthest.distanceSquared()
+                || (distanceSquared == farthest.distanceSquared() && pos.asLong() >= farthest.pos().asLong())) return;
+        }
+        if (!(chunk.getBlockEntities().get(pos) instanceof SignBlockEntity sign)) return;
+        positionSignLabel(pos);
+        if (!NametagUtils.to2D(signLabelPoint, 1, false) || !Double.isFinite(signLabelPoint.x) || !Double.isFinite(signLabelPoint.y)
+            || signLabelPoint.x < 0 || signLabelPoint.y < 0 || signLabelPoint.x > mc.getWindow().getWidth()
+            || signLabelPoint.y > mc.getWindow().getHeight()) return;
+
+        String text = SignPreview.label(sign.getText(SignTextSlot.FRONT), sign.getText(SignTextSlot.BACK), mc.isTextFilteringEnabled());
+        if (text == null) return;
+        if (signLabels.size() == SIGN_PREVIEW_LIMIT) signLabels.remove();
+        signLabels.add(new SignLabel(pos, text, distanceSquared));
+    }
+
+    @EventHandler
+    private void onSignLabels(Render2DEvent event) {
+        if (!signPreviews.get() || level == null || level != mc.level) {
+            signLabels.clear();
+            return;
+        }
+        if (signLabels.isEmpty()) return;
+        List<SignLabel> nearest = new ArrayList<>(signLabels);
+        signLabels.clear();
+        nearest.sort(SIGN_LABEL_ORDER);
+        signLabelLayout.clear();
+        WorldMarkerHudSpace.reserve(signLabelLayout, event.graphics);
+        signLabelBatch.begin(event.graphics);
+        for (SignLabel label : nearest) {
+            positionSignLabel(label.pos());
+            signLabelBatch.add(signLabelPoint, label.text(), lineColor.get(), signLabelLayout, false);
+        }
+        signLabelBatch.end(event.graphics);
+    }
+
+    private void positionSignLabel(BlockPos pos) {
+        signLabelPoint.set(pos.getX() + 0.5, pos.getY() + 1.05, pos.getZ() + 0.5);
+    }
+
+    private record SignLabel(BlockPos pos, String text, double distanceSquared) {}
 }

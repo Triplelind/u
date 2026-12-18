@@ -55,6 +55,17 @@ public final class ScreenBoxProjectionTest {
         check(box.edgeMarker(false, min, max, -4, 0, 2, 12, anchor, direction), "Rear arrow uses the rotated camera frame");
         near(anchor.x, 488, 0.01, "scaled edge inset");
         check(!box.project(Double.NaN, 0, -5, 1, 1, -3, min, max), "Non-finite input is rejected");
+
+        Vector3d point = new Vector3d();
+        box.setFrame(perspective, view, -30_000_000, 64, -30_000_000, 1000, 800, 2);
+        check(box.projectHudPoint(-29_999_900, 164, -30_020_000, point), "HUD points project beyond the world far plane");
+        near(point.x, 251.25, 0.01, "far marker x after camera subtraction and GUI scale");
+        near(point.y, 199, 0.01, "far marker y");
+        check(!box.projectHudPoint(-29_999_900, 64, -29_980_000, point), "Behind-camera HUD point is rejected");
+        check(box.edgeMarker(false, point, point, -29_999_900, 64, -29_980_000, 12, anchor, direction),
+            "A distant behind-camera HUD position still has a bearing");
+        near(anchor.x, 488, 0.01, "distant rear-right target uses right edge");
+        check(!box.projectHudPoint(Double.NaN, 0, -5, point), "Non-finite HUD coordinates are rejected");
     }
 
     private static void near(double actual, double expected, double tolerance, String message) {

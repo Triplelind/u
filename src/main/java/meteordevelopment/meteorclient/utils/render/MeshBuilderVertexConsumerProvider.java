@@ -78,6 +78,11 @@ public class MeshBuilderVertexConsumerProvider implements IVertexConsumerProvide
         vertexConsumer.fixedColor(color.r, color.g, color.b, color.a);
     }
 
+    /** Discards a partial quad before the next independent model is rendered. */
+    public void discardIncompleteQuad() {
+        vertexConsumer.discardIncompleteQuad();
+    }
+
     @Override
     public void setOffset(int offsetX, int offsetY, int offsetZ) {
         vertexConsumer.setOffset(offsetX, offsetY, offsetZ);
@@ -103,6 +108,10 @@ public class MeshBuilderVertexConsumerProvider implements IVertexConsumerProvide
             this.offsetX = offsetX;
             this.offsetY = offsetY;
             this.offsetZ = offsetZ;
+        }
+
+        public void discardIncompleteQuad() {
+            i = 0;
         }
 
         @Override

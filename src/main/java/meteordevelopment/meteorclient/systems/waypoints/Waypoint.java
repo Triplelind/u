@@ -66,6 +66,7 @@ public class Waypoint implements ISerializable<Waypoint> {
         .name("max-visible-distance")
         .description("How far away to render the waypoint.")
         .defaultValue(5000)
+        .sliderRange(0, 30000)
         .build()
     );
 

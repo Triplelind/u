@@ -13,6 +13,8 @@ import java.util.ArrayDeque;
 /** A receipt for one selected location. Holds observations, never world or chunk references. */
 final class StorageMarkerReceipt {
     private static final int HISTORY_LIMIT = 3;
+    private static final String CURRENT_WAYPOINT = "Storage marker";
+    private static final String LAST_SEEN_WAYPOINT = "Last seen storage";
     private final ArrayDeque<Observation> history = new ArrayDeque<>(HISTORY_LIMIT);
     private BlockPos pos;
 
@@ -41,10 +43,27 @@ final class StorageMarkerReceipt {
     Observation current() { return history.peekFirst(); }
     Iterable<Observation> history() { return history; }
 
+    String waypointName() {
+        Observation observation = current();
+        if (pos == null || observation == null) return null;
+        return observation.status == Status.BlockEntity || observation.status == Status.BlockState
+            ? CURRENT_WAYPOINT : LAST_SEEN_WAYPOINT;
+    }
+
+    static boolean isStorageWaypointName(String name) {
+        return CURRENT_WAYPOINT.equals(name) || LAST_SEEN_WAYPOINT.equals(name);
+    }
+
     void select(BlockPos pos) {
         if (pos.equals(this.pos)) return;
         clear();
         this.pos = pos.immutable();
+    }
+
+    boolean selectIfPresent(BlockPos pos) {
+        if (pos == null) return false;
+        select(pos);
+        return true;
     }
 
     void observe(Status status, Block block, long millis) {

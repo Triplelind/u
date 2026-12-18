@@ -94,6 +94,17 @@ final class ScreenBoxProjection {
         return true;
     }
 
+    /** Project a known position onto the HUD without applying the world's depth limits. */
+    boolean projectHudPoint(double x, double y, double z, Vector3d screen) {
+        intersection.set((float) (x - cameraX), (float) (y - cameraY), (float) (z - cameraZ), 1).mul(viewProjection);
+        if (!intersection.isFinite() || intersection.w <= 0) return false;
+        double screenX = (0.5 + 0.5 * intersection.x / intersection.w) * width;
+        double screenY = (0.5 - 0.5 * intersection.y / intersection.w) * height;
+        if (!Double.isFinite(screenX) || !Double.isFinite(screenY)) return false;
+        screen.set(screenX, screenY, 0);
+        return true;
+    }
+
     private static float nearDistance(Vector4f point) {
         return point.z + point.w;
     }

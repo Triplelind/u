@@ -59,6 +59,7 @@ import meteordevelopment.meteorclient.systems.modules.misc.PlayerWatch;
 import meteordevelopment.meteorclient.systems.modules.render.ServerSignals;
 import meteordevelopment.meteorclient.systems.modules.render.StorageESP;
 import meteordevelopment.meteorclient.systems.modules.world.StorageActivity;
+import meteordevelopment.meteorclient.systems.modules.world.ChunkInsights;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.entity.EntityEvent;
@@ -144,6 +145,13 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
     private void meteor$observeAnimate(ClientboundSwingAnimationPacket packet, CallbackInfo ci) {
         if (level == null || level != minecraft.level || !Modules.get().isActive(ServerSignals.class)) return;
         MeteorClient.EVENT_BUS.post(new ServerEntityAnimationEvent(packet));
+    }
+
+    @Inject(method = "handleLightUpdatePacket", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$observeLightUpdate(ClientboundLightUpdatePacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        ServerSignals signals = Modules.get().get(ServerSignals.class);
+        if (signals != null && signals.wantsUnloadedLightReports()) MeteorClient.EVENT_BUS.post(new ServerLightUpdateEvent(packet));
     }
 
     @Inject(method = "handleBlockUpdate", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
@@ -269,7 +277,8 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
     private void meteor$observeChunkUnloading(ClientboundForgetLevelChunkPacket packet, CallbackInfo ci) {
         if (level == null || level != minecraft.level) return;
         StorageESP storage = Modules.get().get(StorageESP.class);
-        if (storage == null || !storage.wantsStorageSightings()) return;
+        ChunkInsights insights = Modules.get().get(ChunkInsights.class);
+        if ((storage == null || !storage.wantsStorageSightings()) && (insights == null || !insights.wantsBaseLeadOverlay())) return;
         var pos = packet.pos();
         LevelChunk chunk = level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false);
         if (chunk != null) MeteorClient.EVENT_BUS.post(new ChunkUnloadingEvent(chunk));

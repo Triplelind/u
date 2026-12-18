@@ -35,6 +35,12 @@ public final class WorldMarkerLabelLayoutTest {
         layout.clear();
         check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0) != null, "clearing must remove reserved areas");
         layout.clear();
+        // A nearby HUD reservation can reject a long equipment label while leaving
+        // enough space at the same anchor for its name-and-distance fallback.
+        layout.reserve(0, 0, 80, 100);
+        check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0) == null, "long label should collide");
+        check(layout.tryPlaceNear(100, 70, 30, 20, 200, 100, 0, 0) != null, "compact fallback should fit");
+        layout.clear();
         var leftArrow = layout.tryPlaceNear(12, 300, 120, 20, 800, 600, 30, 80);
         var rightArrow = layout.tryPlaceNear(788, 300, 120, 20, 800, 600, 30, 80);
         var bottomArrow = layout.tryPlaceNear(400, 590, 120, 20, 800, 600, 30, 80);

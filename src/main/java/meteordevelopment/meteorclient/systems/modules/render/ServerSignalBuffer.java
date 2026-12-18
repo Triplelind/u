@@ -41,6 +41,10 @@ final class ServerSignalBuffer {
         signals.addLast(new Signal(label, x, y, z, now));
     }
 
+    void removeAt(double x, double y, double z) {
+        signals.removeIf(signal -> signal.x == x && signal.y == y && signal.z == z);
+    }
+
     void expire(long now, long lifetime) {
         while (!signals.isEmpty() && now - signals.getFirst().created >= lifetime) signals.removeFirst();
     }

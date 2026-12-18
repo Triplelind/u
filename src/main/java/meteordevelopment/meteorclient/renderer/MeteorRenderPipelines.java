@@ -160,11 +160,12 @@ public abstract class MeteorRenderPipelines {
 
     public static final int OUTLINE_TILE_SIZE = 16;
 
-    public static final RenderPipeline POST_OUTLINE = outline("outline", false, false);
-    public static final RenderPipeline POST_OUTLINE_DISTANCE = outline("outline_distance", true, false);
-    public static final RenderPipeline POST_OUTLINE_CACHED = outline("outline_cached", true, true);
+    public static final RenderPipeline POST_OUTLINE = outline("outline", false, false, false);
+    public static final RenderPipeline POST_OUTLINE_DISTANCE = outline("outline_distance", true, false, false);
+    public static final RenderPipeline POST_OUTLINE_CACHED = outline("outline_cached", true, true, false);
+    public static final RenderPipeline POST_OUTLINE_SOFT_GLOW = outline("outline_soft_glow", true, true, true);
 
-    private static RenderPipeline outline(String name, boolean distanceField, boolean cached) {
+    private static RenderPipeline outline(String name, boolean distanceField, boolean cached, boolean softGlow) {
         var uniforms = BindGroupLayout.builder()
             .withUniform("u_Texture", UniformType.COMBINED_IMAGE_SAMPLER)
             .withUniform("PostData", UniformType.UNIFORM_BUFFER)
@@ -184,6 +185,7 @@ public abstract class MeteorRenderPipelines {
             .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
             .withCull(false);
         if (distanceField) builder.withShaderDefine("DISTANCE_FIELD");
+        if (softGlow) builder.withShaderDefine("SOFT_GLOW");
         if (cached) builder.withShaderDefine("ROW_OFFSETS").withShaderDefine("OUTLINE_TILE_SIZE", OUTLINE_TILE_SIZE);
         return add(builder.build());
     }

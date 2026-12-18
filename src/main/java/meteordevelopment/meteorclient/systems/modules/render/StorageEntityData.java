@@ -35,15 +35,18 @@ final class StorageEntityData {
         }
         if (!shulkerItems) return null;
 
-        ItemStack stack;
-        if (entity instanceof ItemEntity item) stack = item.getItem();
-        else if (entity instanceof ItemFrame frame) stack = frame.getItem();
-        else if (entity instanceof Display.ItemDisplay display) stack = display.getItemStack();
-        else return null;
+        ItemStack stack = displayedItem(entity);
 
         if (stack.isEmpty() || !(stack.getItem() instanceof BlockItem item) || !(item.getBlock() instanceof ShulkerBoxBlock)) return null;
         ItemContainerContents contents = stack.get(DataComponents.CONTAINER);
         return contents != null && contents.nonEmptyItems().iterator().hasNext() ? Kind.FILLED_SHULKER_ITEM : Kind.SHULKER_ITEM;
+    }
+
+    static ItemStack displayedItem(Entity entity) {
+        if (entity instanceof ItemEntity item) return item.getItem();
+        if (entity instanceof ItemFrame frame) return frame.getItem();
+        if (entity instanceof Display.ItemDisplay display) return display.getItemStack();
+        return ItemStack.EMPTY;
     }
 
     static AABB displayBounds(Display.BlockDisplay display, float tickDelta, float cameraYaw, float cameraPitch) {
